@@ -22,6 +22,7 @@ pub mod drain;
 pub mod drain_events;
 pub mod http;
 pub mod identity;
+mod leader_wake;
 pub mod move_events;
 pub mod move_guard;
 pub mod orchestrate;

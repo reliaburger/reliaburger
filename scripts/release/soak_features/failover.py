@@ -65,14 +65,23 @@ def facts(move):
 
 
 def over_window(move):
-    """Whether a failover record calls its cut older than max_loss. The record
-    measures the cut's age when the failover activated, so it counts the
-    minutes the home lay dead, when nothing was written: with FAILOVER_AFTER
-    at 120 s, an app whose window is under about three and a half minutes is
-    "over" on every automatic failover, however little it lost. The lane
-    counts these and judges the loss from the ledger instead."""
-    cut_age, max_loss, _, _ = facts(move)
-    return bool(max_loss) and cut_age > max_loss
+    """Whether a failover's record says it may have lost more than max_loss:
+    `loss_bound_ms`, from the cut to the home's last word and the writer
+    lease it may have written under after it. Only an operator's failover may
+    (#3385); window_problems fails an automatic one."""
+    failover = (move or {}).get("failover") or {}
+    max_loss = int(failover.get("max_loss_ms") or 0)
+    return bool(max_loss) and int(failover.get("loss_bound_ms") or 0) > max_loss
+
+
+def window_problems(move):
+    """max_loss is the limit on what an automatic failover may lose (#3385):
+    its record must never say more."""
+    failover = (move or {}).get("failover") or {}
+    if not failover.get("automatic") or not over_window(move):
+        return []
+    return [f"the leader failed over by itself with up to {int(failover['loss_bound_ms']) // 1000} s of writes to "
+            f"lose, past the app's {int(failover['max_loss_ms']) // 1000} s max_loss"]
 
 
 def tombstone_problems(tombstones, decided):
@@ -105,6 +114,7 @@ def slot_problems(record, app="soak-standby", serve_bound=SERVE_BOUND, lost="los
     if not isinstance(move, dict):
         problems.append("no failover record names the app")
         return problems
+    problems += window_problems(move)
     cut_age, max_loss, taken, decided = facts(move)
     summary = node_loss.parse_summary(record.get("ledger"))
     if summary is None:
@@ -117,15 +127,17 @@ def slot_problems(record, app="soak-standby", serve_bound=SERVE_BOUND, lost="los
         else:
             last_old = max(run["last_t"] for run in before)
             last_seq = max(run["last"] for run in before)
+            # Time the app was down before the cut isn't time it lost.
+            held_to = node_loss.complete_to(node_loss.parse_summary(record.get("ledger_before")), last_seq, last_old)
             cut_at = record.get("cut_at")
             if isinstance(cut_at, int):
-                loss = cut_at - last_old
+                loss = cut_at - held_to
                 if max_loss and loss > max_loss + node_loss.CLOCK_SKEW:
                     problems.append(f"the failover lost {loss} s of writes, past the app's {max_loss} s max_loss")
                 if loss > cut_age + node_loss.CLOCK_SKEW + node_loss.LINE_EVERY:
                     problems.append(f"the failover lost {loss} s of writes, more than the {cut_age} s its record "
                                     f"names")
-            if taken and last_old < taken - node_loss.LINE_EVERY - node_loss.CLOCK_SKEW:
+            if taken and held_to < taken - node_loss.LINE_EVERY - node_loss.CLOCK_SKEW:
                 problems.append(f"the cut taken at {taken} holds writes only up to {last_old}")
             pre = record.get("pre") or {}
             if (isinstance(pre.get("seq"), int) and isinstance(pre.get("t"), int) and taken
@@ -180,8 +192,8 @@ def judge_slots(state, text):
 
 def judge_moves(state, text):
     """Every failover the cluster recorded, the soak's own power-offs' too,
-    counted once each, with those whose record calls them over max_loss
-    (over_window). The copies they left aside are judged against when each
+    counted once each. An automatic one whose record says it may have lost
+    more than max_loss fails (window_problems). The copies they left aside are judged against when each
     was decided (judge_tombstones)."""
     found = []
     seen = state.setdefault("moves_seen", {})
@@ -198,6 +210,9 @@ def judge_moves(state, text):
             bump(state, "automatic")
         if over_window(move):
             bump(state, "over_window")
+        for problem in window_problems(move):
+            bump(state, "window_problems")
+            found.append(sustained_check.finding("max-loss", "fail", f"move {move.get('id')}: {problem}"))
     return found
 
 
@@ -284,8 +299,13 @@ def gates(state, metadata, elapsed):
              check="never two writers: the ledger's runs never interleave, and no copy kept aside holds a write "
                    "made after its failover was decided",
              observed=f"{get('failovers', 0)} failovers recorded ({get('automatic', 0)} automatic, "
-                      f"{get('over_window', 0)} whose record calls the cut older than max_loss); "
+                      f"{get('over_window', 0)} that may have lost more than max_loss); "
                       f"{get('ledger_reads', 0)} ledger reads, {get('writer_problems', 0)} writer problems",
              required="0 writer problems",
              verdict="PASS" if not get("writer_problems") else "FAIL"),
+        dict(feature="Standby failover",
+             check="no automatic failover's record says it may have lost more than max_loss",
+             observed=f"{get('automatic', 0)} automatic, {get('window_problems', 0)} past max_loss",
+             required="0 past max_loss",
+             verdict="PASS" if not get("window_problems") else "FAIL"),
     ]

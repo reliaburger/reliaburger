@@ -18,7 +18,8 @@ pub struct DrainRequest {
     /// [`crate::cluster::drain::DEFAULT_TIMEOUT_SECS`] when absent.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
-    /// Stop the workloads that can't move, leaving their data in place.
+    /// Stop the workloads that can't move, leaving their data in place,
+    /// and the replicas that wait because no other node can take them.
     #[serde(default)]
     pub force: bool,
     /// Move volume apps cold (#657): each stops, its volume travels, and it

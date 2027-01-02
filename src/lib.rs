@@ -70,4 +70,7 @@ pub mod testkit;
 pub mod tls_provider;
 pub mod units;
 pub mod upgrade;
+// No issue numbers in user-visible strings (#3362): tests only.
+#[cfg(test)]
+mod user_text_rule;
 pub mod wrapper;

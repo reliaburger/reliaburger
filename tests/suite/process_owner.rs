@@ -209,6 +209,20 @@ impl Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        self.stop();
+        // An owner removes its control socket's directory, in /tmp and not
+        // in the test's TempDir, only when it retires. One that exits on a
+        // failed write, or is killed, leaves it there for good (#3039).
+        if let Some(directory) = self.socket.parent() {
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+}
+
+impl Owner {
+    /// Ask the owner to kill its workload, and kill the owner if it hasn't
+    /// exited within 3 s.
+    fn stop(&mut self) {
         if self.child.try_wait().ok().flatten().is_some() {
             return;
         }
@@ -495,6 +509,16 @@ fn failed_terminal_persistence_does_not_publish_retirement() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(path.is_dir());
+    // Its control socket's directory is in /tmp, outside the launch's own
+    // directory, so an owner that exits on an error removes it itself: a
+    // dead owner's socket answers nobody, and nothing else ever removed it
+    // (#3039).
+    let socket_directory = owner.socket.parent().unwrap();
+    assert!(
+        !socket_directory.exists(),
+        "{} outlived its owner",
+        socket_directory.display()
+    );
     let last: serde_json::Value = serde_json::from_slice(
         &std::fs::read(owner.directory.path().join("last-confirmed.json")).unwrap(),
     )
@@ -549,4 +573,122 @@ fn owner_reaps_orphaned_descendants_while_the_workload_runs() {
         record["phase"]["exit_code"], 5,
         "reaping orphans lost the workload's own exit status"
     );
+}
+
+/// Send `request` with `descriptors` beside its first byte, as Bun's
+/// streaming exec does.
+fn send_with_descriptors(socket: &UnixStream, request: &[u8], descriptors: &[std::os::fd::RawFd]) {
+    use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+    use std::os::fd::AsRawFd;
+    let rights = [ControlMessage::ScmRights(descriptors)];
+    let control: &[ControlMessage] = if descriptors.is_empty() { &[] } else { &rights };
+    let sent = sendmsg::<()>(
+        socket.as_raw_fd(),
+        &[std::io::IoSlice::new(request)],
+        control,
+        MsgFlags::empty(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(sent, request.len(), "the whole request went in one message");
+}
+
+/// A stalled owner can find a complete exec request whose caller gave up
+/// and went away while it waited (#3401). The caller was told the exec
+/// failed and may have run it again, so the owner must not start it.
+///
+/// Only Linux can fail this: macOS refuses to set a timeout on a socket
+/// whose peer has gone, so an owner there drops such a request unread.
+#[test]
+fn an_exec_whose_caller_left_before_the_owner_read_it_never_starts() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+    use std::os::fd::AsRawFd;
+
+    let mut owner = Owner::start("sleep 60");
+    owner.wait_phase("running");
+    let pid = Pid::from_raw(owner.child.id() as i32);
+    let null = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .unwrap();
+    let handed = [null.as_raw_fd(); 3];
+
+    for (action, descriptors) in [("exec", &handed[..0]), ("attach", &handed[..])] {
+        let request = |marker: &std::path::Path| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "nonce": owner.nonce,
+                    "action": action,
+                    "command": ["/bin/sh", "-c", format!("echo ran > {}", marker.display())],
+                })
+            )
+        };
+        let abandoned = owner.directory.path().join(format!("{action}-abandoned"));
+        let waited_for = owner.directory.path().join(format!("{action}-waited-for"));
+
+        kill(pid, Signal::SIGSTOP).unwrap();
+        let socket = UnixStream::connect(&owner.socket).unwrap();
+        send_with_descriptors(&socket, request(&abandoned).as_bytes(), descriptors);
+        drop(socket);
+        // Clients that never finish a request keep the owner in this turn,
+        // so an exec it had started stays up until the owner next looks at
+        // the exec's own socket and cancels it.
+        let stalled: Vec<UnixStream> = (0..3)
+            .map(|_| UnixStream::connect(&owner.socket).unwrap())
+            .collect();
+        // Every exec gets a helper directory beside the owner's record,
+        // which lasts at least until this turn ends. Watching for one sees
+        // a launch even when the cancel then beats the command to its start.
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = {
+            let (done, directory) = (done.clone(), owner.directory.path().to_path_buf());
+            let marker = abandoned.display().to_string();
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let launched = std::fs::read_dir(&directory)
+                        .unwrap()
+                        .flatten()
+                        .filter_map(|entry| {
+                            std::fs::read_to_string(entry.path().join("owner.json")).ok()
+                        })
+                        .any(|record| record.contains(&marker));
+                    if launched {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                false
+            })
+        };
+        kill(pid, Signal::SIGCONT).unwrap();
+
+        // A caller that stays gets its command run, by the same owner after
+        // it has dealt with the abandoned request.
+        let socket = UnixStream::connect(&owner.socket).unwrap();
+        send_with_descriptors(&socket, request(&waited_for).as_bytes(), descriptors);
+        socket
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let answered = BufReader::new(&socket)
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(&line.unwrap()).unwrap())
+            .find(|answer| answer["started"].is_null())
+            .expect("the owner answers a caller that waits");
+        assert_eq!(answered["exit_code"], 0, "{action}: {answered}");
+        assert!(
+            waited_for.exists(),
+            "{action}: the waiting caller's command ran"
+        );
+        done.store(true, Ordering::Relaxed);
+        assert!(
+            !watcher.join().unwrap() && !abandoned.exists(),
+            "{action}: the owner started a command whose caller had gone"
+        );
+        drop(stalled);
+    }
+    owner.request(&owner.nonce, "kill");
+    owner.wait_phase("retired");
 }

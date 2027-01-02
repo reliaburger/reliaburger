@@ -1564,6 +1564,30 @@ impl BunClient {
         self.apply_request(config, None, false, false).await
     }
 
+    /// Whether this client's token may apply at all: `Ok`, or the refusal
+    /// `apply` itself gives.
+    ///
+    /// There's no "who am I" route, so this sends `/v1/apply` a manifest no
+    /// node accepts. The route checks the caller before it reads the
+    /// manifest, so a 401 or 403 is the caller's, and a 400 says the caller
+    /// got past that check, with nothing applied or audited.
+    pub async fn check_may_apply(&self) -> Result<(), RelishError> {
+        let response = self
+            .http()?
+            .post(format!("{}/v1/apply", self.base_url))
+            .body("only_checking_access = true")
+            .send()
+            .await
+            .map_err(classify_error)?;
+        match response.status().as_u16() {
+            200..=299 | 400 => Ok(()),
+            status => Err(RelishError::ApiError {
+                status,
+                body: response.text().await.unwrap_or_default(),
+            }),
+        }
+    }
+
     /// Deploy apps under a server-owned Phase 15 resource lease.
     pub async fn apply_with_lease(
         &self,
@@ -2138,6 +2162,47 @@ impl BunClient {
                 status: 0,
                 body: format!("failed to parse response: {error}"),
             })
+    }
+
+    /// The last `tail` lines one instance wrote, oldest first, from the node
+    /// this client asks: [`via_node`](Self::via_node) names the one it's on.
+    pub async fn instance_log_tail(
+        &self,
+        app: &str,
+        namespace: &str,
+        instance: &str,
+        tail: usize,
+    ) -> Result<Vec<String>, RelishError> {
+        let query = LogOptions {
+            tail: Some(tail),
+            instance: Some(instance.to_string()),
+            ..LogOptions::default()
+        };
+        let response = self
+            .http()?
+            .get(format!(
+                "{}{}",
+                self.base_url,
+                app_path("/v1/logs/entries", app, namespace)?
+            ))
+            .query(&query.query_params())
+            .send()
+            .await
+            .map_err(classify_error)?;
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(RelishError::ApiError { status, body });
+        }
+        let entries: Vec<crate::ketchup::types::LogEntry> =
+            response
+                .json()
+                .await
+                .map_err(|error| RelishError::ApiError {
+                    status: 0,
+                    body: format!("failed to parse response: {error}"),
+                })?;
+        Ok(entries.into_iter().map(|entry| entry.line).collect())
     }
 
     /// Fetch an app's deploy history from every node, each entry tagged
@@ -3459,13 +3524,14 @@ impl BunClient {
     ///
     /// The registry destination is server-owned (JOB2): the node uses
     /// its own `[images] registry_port`, so the CLI does not (and must
-    /// not) send one in the body.
+    /// not) send one in the body. The answer says which platforms the build
+    /// targets, which the cluster chooses when `spec` names none.
     pub async fn submit_build(
         &self,
         name: &str,
         context_digest: &str,
         spec: &crate::config::build::BuildSpec,
-    ) -> Result<u64, RelishError> {
+    ) -> Result<crate::bun::build_runner::BuildAccepted, RelishError> {
         let url = format!("{}/v1/build", self.base_url);
         let response = self
             .http()?
@@ -3485,16 +3551,10 @@ impl BunClient {
             return Err(RelishError::ApiError { status, body });
         }
 
-        let json: serde_json::Value = response.json().await.map_err(|e| RelishError::ApiError {
+        response.json().await.map_err(|e| RelishError::ApiError {
             status: 0,
             body: format!("failed to parse response: {e}"),
-        })?;
-        json["build_id"]
-            .as_u64()
-            .ok_or_else(|| RelishError::ApiError {
-                status,
-                body: format!("no build_id in response: {json}"),
-            })
+        })
     }
 
     /// Progress of a submitted build (`GET /v1/build/{id}`).

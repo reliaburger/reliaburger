@@ -626,21 +626,10 @@ async fn the_granted_agent_clears_every_workload_fault_in_its_scope_and_no_other
     assert_eq!(cleared[0].details["sponsor"], "alice");
 }
 
-/// A node fault's clear is a node fault too: refused for an agent token.
-#[tokio::test]
-async fn an_agent_never_clears_a_node_fault() {
-    let day = game_day("agent-fault-node-clear", agent_chaos_policy()).await;
-    let (status, body) = day
-        .send(
-            "DELETE",
-            "/v1/fault/1?node=node-a&acknowledged=true",
-            &day.chaos,
-            String::new(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert!(body.to_string().contains("node"), "{body}");
-}
+// The agent's refusals of a node fault's clear are in
+// `cluster_routing_tests`, whose fake agents can hold a node fault:
+// `an_agent_never_clears_a_node_fault` and
+// `a_forwarded_agent_clear_is_judged_by_the_node_that_holds_the_fault`.
 
 /// An owner node repeats the agent's rails: a share of a routed fault that
 /// another node forwards (`?injection_node=..&injection_id=..`, its
@@ -687,21 +676,87 @@ async fn an_owner_node_refuses_a_forwarded_share_the_entry_node_would_refuse() {
     assert!(day.faults().await.is_empty());
 }
 
-/// A peer's fan-out of a clear (`?local=true`) is judged as any clear: an
-/// agent sending one straight to a node still can't clear a node fault.
+/// `relish agent fault clear ID`, as the command sends it: it reads the
+/// cluster's faults, finds the node that holds the id and sends the clear
+/// with `?node=OWNER`. That query only routes, so the granted agent clears
+/// its own fault by id, and is still refused a fault outside its
+/// namespaces.
 #[tokio::test]
-async fn a_peers_local_clear_still_refuses_an_agent_a_node_fault() {
-    let day = game_day("agent-fault-local-clear", agent_chaos_policy()).await;
+async fn the_granted_agent_clears_its_fault_by_id_as_relish_sends_it() {
+    use crate::relish::agent::fault::{ClearArgs, InjectArgs, InjectKind, clear, inject};
+    let day = game_day("agent-fault-clear-by-id", agent_chaos_policy()).await;
+    day.lease_staging(&day.chaos).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = day.app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+    let chaos = crate::relish::client::BunClient::new_with_token(&url, Some(&day.chaos));
+    let args = InjectArgs {
+        kind: InjectKind::Dns,
+        app: "api".to_string(),
+        namespace: "shop-staging".to_string(),
+        value: None,
+        from: None,
+        instance: None,
+        count: None,
+        duration: None,
+        reason: "can the agent clean up by id?".to_string(),
+    };
+
+    let id = inject(&chaos, &args).await.unwrap().data.fault.id;
+    let by_id = ClearArgs {
+        id: Some(id),
+        namespace: None,
+    };
+    let cleared = clear(&chaos, &by_id).await;
+    assert!(cleared.is_ok(), "{cleared:?}");
+    assert!(day.faults().await.is_empty());
+
+    // The same request, spelled out: the id and the node that holds it.
+    let id = inject(&chaos, &args).await.unwrap().data.fault.id;
+    let listed = chaos.list_cluster_faults().await.unwrap();
+    let owner = listed.faults[0]
+        .node
+        .clone()
+        .expect("the listing names the owner");
     let (status, body) = day
         .send(
             "DELETE",
-            "/v1/fault/1?node=node-a&acknowledged=true&local=true",
+            &format!("/v1/fault/{id}?node={owner}&acknowledged=true"),
             &day.chaos,
             String::new(),
         )
         .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert!(body.to_string().contains("node"), "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(day.faults().await.is_empty());
+
+    // A person's fault in another namespace stays theirs.
+    let (status, body) = day
+        .inject(&day.alice, fault("web", "shop", serde_json::json!({})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let production = day.faults().await[0].id;
+    let refused = clear(
+        &chaos,
+        &ClearArgs {
+            id: Some(production),
+            namespace: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        refused.code,
+        crate::relish::agent::ErrorCode::Forbidden,
+        "{refused:?}"
+    );
+    assert_eq!(day.faults().await.len(), 1);
 }
 
 /// The kill switch: revoking the agent token clears every fault it

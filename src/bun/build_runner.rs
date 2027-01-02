@@ -6,8 +6,8 @@
 //! response. This module lifts that handler body into a spawned
 //! runner behind a small tracker: `POST /v1/build` answers `202` with
 //! a build id immediately, `GET /v1/build/{id}` reports progress, and
-//! nodes without `buildah` delegate to a peer that reported the
-//! capability in its state reports.
+//! nodes without `buildah` delegate to a peer that says it has it when
+//! asked for its capabilities.
 //!
 //! Since 12b.2 (JOB4/JOB7/D18) the tracker is Raft-durable when a
 //! council exists: ids come from a replicated counter (never reused
@@ -28,6 +28,8 @@ use serde::{Deserialize, Serialize};
 use crate::meat::batch_ids::epoch_now_secs;
 
 use super::api::ApiState;
+use super::api::build_platforms::{PlatformChoice, ask_nodes, platforms_for};
+use super::capabilities::{BUILDAH_PROBE_TIMEOUT, CAPABILITY_TTL_MILLIS};
 
 /// How long a terminal build record is kept before registration-time
 /// pruning removes it.
@@ -49,6 +51,14 @@ pub const RUNNING_BUILD_DEADLINE_SECS: u64 = 24 * 3600;
 /// state to Raft: long enough to ride out a leader election.
 const FINAL_STATE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// How long a build request waits for this node's own Buildah to answer.
+///
+/// Far longer than the capability report's [`BUILDAH_PROBE_TIMEOUT`], which
+/// has to fit inside a five-second collection. Only someone who asked for a
+/// build waits this long, and the first `buildah --version` on a busy node
+/// with a cold disk has taken over three seconds.
+pub const BUILD_REQUEST_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// How this node runs image builds.
 #[derive(Debug, Clone)]
 pub struct BuildSettings {
@@ -59,6 +69,27 @@ pub struct BuildSettings {
     /// `[images] build_cache_max_bytes`: how much Buildah storage may stay
     /// behind after a build's own images are removed.
     pub cache_max_bytes: u64,
+    /// How a build request asks whether this node's Buildah is there.
+    pub probe: BuildahProbe,
+}
+
+/// The program that answers for Buildah, and how long a build request waits
+/// for it. Tests name a script and a short wait.
+#[derive(Debug, Clone)]
+pub struct BuildahProbe {
+    /// Run as `<program> --version`.
+    pub program: std::path::PathBuf,
+    /// How long it has to answer.
+    pub deadline: std::time::Duration,
+}
+
+impl Default for BuildahProbe {
+    fn default() -> Self {
+        Self {
+            program: "buildah".into(),
+            deadline: BUILD_REQUEST_PROBE_TIMEOUT,
+        }
+    }
 }
 
 impl BuildSettings {
@@ -68,6 +99,7 @@ impl BuildSettings {
             timeout_secs,
             storage: crate::pickle::build::BuildahStorage::under(storage_base),
             cache_max_bytes,
+            probe: BuildahProbe::default(),
         }
     }
 
@@ -96,6 +128,16 @@ pub struct BuildSubmitRequest {
     pub spec: crate::config::build::BuildSpec,
 }
 
+/// Answer to `/v1/build` and `/v1/build/run`: the build was accepted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildAccepted {
+    /// The id to poll with `GET /v1/build/{id}`.
+    pub build_id: u64,
+    /// The platforms it builds for, and why those (#3376).
+    #[serde(flatten)]
+    pub platforms: PlatformChoice,
+}
+
 /// Lifecycle of one tracked build.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case", tag = "status")]
@@ -104,7 +146,7 @@ pub enum BuildState {
     Running,
     /// Built, pushed, and (when the policy requires it) signed.
     Completed { image: String },
-    /// Any stage failed; the reason is the last useful stderr.
+    /// Any stage failed; the reason is the end of what it printed.
     Failed { reason: String },
     /// Delegated to a peer builder; status reads proxy through.
     Delegated { url: String, remote_id: u64 },
@@ -864,6 +906,43 @@ async fn kill_process_group(pid: u32) {
     }
 }
 
+/// How a subprocess ended, and the end of what it printed.
+struct Finished {
+    status: std::process::ExitStatus,
+    /// Its last [`FAILURE_LINES`] lines, stdout and stderr together, in the
+    /// order it printed them.
+    tail: String,
+}
+
+/// Read `output` to its end, keeping only its last [`FAILURE_BYTES`].
+async fn read_tail(mut output: tokio::net::unix::pipe::Receiver) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut kept = Vec::new();
+    let mut cut = false;
+    let mut chunk = vec![0; 16 * 1024];
+    loop {
+        let read = output.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        kept.extend_from_slice(&chunk[..read]);
+        if kept.len() > FAILURE_BYTES {
+            kept.drain(..kept.len() - FAILURE_BYTES);
+            cut = true;
+        }
+    }
+    // The cut can fall inside a character, which shows as U+FFFD.
+    let text = String::from_utf8_lossy(&kept);
+    let text = if cut {
+        text.trim_start_matches('\u{fffd}')
+    } else {
+        &text
+    };
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    Ok(lines[lines.len().saturating_sub(FAILURE_LINES)..].join("\n"))
+}
+
 /// Run a subprocess in `dir`, bounded by `timeout`. On Unix the child
 /// leads its own process group and `kill_on_drop` is a backstop, so a
 /// timeout kills Buildah *and its children*, not just the parent (JOB6).
@@ -872,30 +951,39 @@ async fn run_bounded(
     args: &[String],
     dir: &std::path::Path,
     timeout: std::time::Duration,
-) -> Result<std::process::Output, BoundedError> {
+) -> Result<Finished, BoundedError> {
+    // One pipe for both streams, so what it printed stays in order.
+    let (reader, writer) = std::io::pipe().map_err(BoundedError::Spawn)?;
+    let output = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into())
+        .map_err(BoundedError::Spawn)?;
     let mut command = tokio::process::Command::new(program);
     command
         .args(args)
         .current_dir(dir)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(writer.try_clone().map_err(BoundedError::Spawn)?)
+        .stderr(writer)
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
 
-    let child = command.spawn().map_err(BoundedError::Spawn)?;
+    let mut child = command.spawn().map_err(BoundedError::Spawn)?;
+    // It holds the pipe's write ends, and the read below ends only once the
+    // last of them is closed.
+    drop(command);
     #[cfg(unix)]
     let pid = child.id();
 
-    // Take stdout/stderr so we can collect them while waiting.
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(output)) => Ok(output),
+    // Read while it runs: a full pipe would stop it.
+    let finished = async { tokio::try_join!(child.wait(), read_tail(output)) };
+    match tokio::time::timeout(timeout, finished).await {
+        Ok(Ok((status, tail))) => Ok(Finished { status, tail }),
         Ok(Err(e)) => Err(BoundedError::Spawn(e)),
         Err(_) => {
-            // Dropping the wait future here also drops `child`, so
-            // `kill_on_drop` SIGKILLs the direct child; the group kill
+            // Dropping `child` SIGKILLs the direct child (`kill_on_drop`)
+            // and leaves tokio to reap it; the group kill
             // reaches its grandchildren too, and keeps going until the
             // group is empty.
+            drop(child);
             #[cfg(unix)]
             if let Some(pid) = pid {
                 kill_process_group(pid).await;
@@ -905,30 +993,90 @@ async fn run_bounded(
     }
 }
 
-/// Why a build was refused when neither this node nor any peer has
-/// Buildah, and what to do instead.
-///
-/// The quickstart guest and the appliance image both ship Buildah (#2144),
-/// so this comes from a cluster of Linux servers set up without it. The ways
-/// out are building elsewhere and pushing into Pickle, which takes any OCI
-/// client, or joining a node that can build: bun hands a build to any peer
-/// that reports Buildah.
-pub const NO_BUILDER_ERROR: &str = "no builder available: no node in this cluster has Buildah \
-     on its PATH. Build the image on a machine with Docker, Podman or Buildah and push it \
-     into Pickle, as in `docker push <node>:5050/<name>:<tag>` with a deployer token \
+/// What to do when no node can build: the end of [`no_builder_error`].
+const NO_BUILDER_WAYS_OUT: &str = "Build the image on a machine with Docker, Podman or Buildah \
+     and push it into Pickle, as in `docker push <node>:5050/<name>:<tag>` with a deployer token \
      (`relish manual images`, under Pushing with docker, podman, skopeo or crane), or add \
      a node with Buildah (an appliance, or a Linux node with the buildah package) to the \
      cluster to build here";
 
-/// Whether this node can build (probed per call — cheap, and the
-/// submit path is rare).
-pub async fn local_buildah_available() -> bool {
-    tokio::process::Command::new("buildah")
+/// Why a build was refused when neither this node nor any peer that answered
+/// has Buildah, and what to do instead. `unheard` names the nodes that
+/// didn't say: one of them may have it.
+///
+/// The quickstart guest and the appliance image both ship Buildah (#2144),
+/// so this usually comes from a cluster of Linux servers set up without it.
+/// The ways out are building elsewhere and pushing into Pickle, which takes
+/// any OCI client, or joining a node that can build: bun hands a build to
+/// any peer that reports Buildah.
+pub fn no_builder_error(unheard: &[&str]) -> String {
+    let why = match unheard {
+        [] => "no node in this cluster has Buildah on its PATH".to_string(),
+        names => format!(
+            "no node that answered has Buildah on its PATH, and {} didn't answer. \
+             Try again once {} back",
+            super::api::build_platforms::listed(names),
+            if names.len() == 1 { "it's" } else { "they're" },
+        ),
+    };
+    format!("no builder available: {why}. {NO_BUILDER_WAYS_OUT}")
+}
+
+/// Whether `program --version` succeeds, or `None` when it hasn't answered
+/// within `deadline`.
+async fn probe_buildah(program: &std::path::Path, deadline: std::time::Duration) -> Option<bool> {
+    let output = tokio::process::Command::new(program)
         .arg("--version")
-        .output()
-        .await
-        .map(|out| out.status.success())
-        .unwrap_or(false)
+        .stdin(std::process::Stdio::null())
+        // Giving up on it mustn't leave it running.
+        .kill_on_drop(true)
+        .output();
+    let answer = tokio::time::timeout(deadline, output).await.ok()?;
+    Some(answer.is_ok_and(|out| out.status.success()))
+}
+
+/// Why a build was refused when this node's own Buildah didn't answer within
+/// `waited` and no peer that answered can build. It says nothing of Buildah
+/// being absent: a slow answer is usually a busy node, and trying again is
+/// the way out.
+pub fn silent_builder_error(waited: std::time::Duration) -> String {
+    format!(
+        "no builder available: Buildah on this node didn't answer within {} s, and no other \
+         node that answered has it. Try again",
+        waited.as_secs()
+    )
+}
+
+/// The last answer a probe gave, and when.
+type LastAnswer = tokio::sync::Mutex<Option<(std::time::Instant, Option<bool>)>>;
+
+/// What this node's capability report says of Buildah. Any token may ask for
+/// the report, so the answer is kept for as long as the report is.
+pub(crate) async fn reported_buildah() -> Option<bool> {
+    static LAST: LastAnswer = LastAnswer::const_new(None);
+    last_answer_or(
+        &LAST,
+        probe_buildah("buildah".as_ref(), BUILDAH_PROBE_TIMEOUT),
+    )
+    .await
+}
+
+/// The answer in `last` while it's fresh, or else `probe`'s. Holding the lock
+/// while it runs keeps it to one probe at a time.
+async fn last_answer_or(
+    last: &LastAnswer,
+    probe: impl Future<Output = Option<bool>>,
+) -> Option<bool> {
+    let fresh_for = std::time::Duration::from_millis(CAPABILITY_TTL_MILLIS);
+    let mut last = last.lock().await;
+    if let Some((at, answer)) = *last
+        && at.elapsed() < fresh_for
+    {
+        return answer;
+    }
+    let answer = probe.await;
+    *last = Some((std::time::Instant::now(), answer));
+    answer
 }
 
 // ---------------------------------------------------------------------------
@@ -947,12 +1095,12 @@ pub struct PeerBuilder {
     pub registry_address: String,
 }
 
-/// All capable peer builders, in membership order: any member whose
-/// latest state report says it has buildah, excluding this node.
-/// Multiple candidates make builder failure retryable (D18).
+/// All capable peer builders, in membership order: every member that
+/// `can_build` says can, excluding this node. Multiple candidates make
+/// builder failure retryable (D18).
 pub fn find_peer_builders(
     members: &[super::api::NodeMembershipInfo],
-    aggregated: &crate::reporting::aggregator::AggregatedState,
+    can_build: impl Fn(&str) -> bool,
     self_name: Option<&str>,
     cluster_http: &crate::cluster::ClusterHttp,
     registry_port: u16,
@@ -960,12 +1108,7 @@ pub fn find_peer_builders(
     members
         .iter()
         .filter(|m| Some(m.node_id.0.as_str()) != self_name)
-        .filter(|m| {
-            aggregated
-                .reports
-                .get(&m.node_id)
-                .is_some_and(|report| report.has_buildah)
-        })
+        .filter(|m| can_build(&m.node_id.0))
         .map(|m| PeerBuilder {
             api_url: cluster_http.url(&m.address.to_string(), ""),
             registry_address: format!("{}:{registry_port}", m.address.ip()),
@@ -1238,11 +1381,25 @@ pub async fn run_build(request: BuildSubmitRequest, build_id: u64, ctx: BuildRun
             finish_build_state(&ctx.api, build_id, BuildState::Completed { image }).await;
         }
         Err(reason) => {
-            crate::diag!("bun: build {build_id} ({}) failed: {reason}", request.name);
+            crate::diag!("{}", failure_log_line(build_id, &request.name, &reason));
             finish_build_state(&ctx.api, build_id, BuildState::Failed { reason }).await;
         }
     }
     ctx.api.active_builds.lock().await.remove(&build_id);
+}
+
+/// What the node's log says about a failed build: the reason's first line,
+/// which says what failed. What the build printed comes after it and stays in
+/// the build's status, because the log isn't separated by namespace.
+fn failure_log_line(build_id: u64, name: &str, reason: &str) -> String {
+    let line = format!("bun: build {build_id} ({name}) failed: ");
+    match reason.split_once('\n') {
+        Some((what, _)) => {
+            let what = what.trim_end_matches(':');
+            format!("{line}{what}; the build's status has the output")
+        }
+        None => line + reason,
+    }
 }
 
 async fn run_build_inner(
@@ -1400,6 +1557,12 @@ async fn run_build_inner(
     Ok(format!("{}:{}", job.destination.name, job.destination.tag))
 }
 
+/// How much of a failed build's output its reason keeps: the last lines, and
+/// no more bytes than this. Forty lines hold a compiler's first error as well
+/// as its summary; the reason is stored in the council with the build.
+const FAILURE_LINES: usize = 40;
+const FAILURE_BYTES: usize = 4096;
+
 /// Run `buildah bud` and the export into `oci_dir`, each bounded by the
 /// per-stage timeout, on the node's own Buildah storage.
 async fn run_buildah_stages(
@@ -1431,9 +1594,12 @@ async fn run_buildah_stages(
         match run_bounded(program, args, ctx_dir, timeout).await {
             Ok(out) if out.status.success() => {}
             Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let tail: String = stderr.lines().rev().take(10).collect::<Vec<_>>().join("\n");
-                return Err(format!("buildah {label} failed: {tail}"));
+                // The output starts on the second line: `failure_log_line`
+                // keeps only the first.
+                return Err(format!(
+                    "buildah {label} failed ({}):\n{}",
+                    out.status, out.tail
+                ));
             }
             Err(BoundedError::Timeout) => {
                 return Err(format!(
@@ -1506,11 +1672,10 @@ async fn run_cleanup_command(cmd: &[String], dir: &std::path::Path, timeout: std
     match run_bounded(program, args, dir, timeout).await {
         Ok(out) if out.status.success() => {}
         Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
             crate::diag!(
                 "bun: build cleanup: `{}` failed: {}",
                 cmd.join(" "),
-                stderr.trim()
+                out.tail
             );
         }
         Err(BoundedError::Timeout) => {
@@ -1613,11 +1778,14 @@ fn parse_build_request(body: &str) -> Result<BuildSubmitRequest, Response> {
 }
 
 /// `POST /v1/build`: run locally when buildah is present, else
-/// delegate to a peer that reported the capability (transferring the
-/// context blob and retrying across candidates, D18/JOB5), else 503.
+/// delegate to a peer that says it has Buildah (transferring the
+/// context blob and retrying across candidates, D18/JOB5), else 503. A
+/// spec that names no platform gets the cluster's here, so whichever node
+/// builds is told which.
 pub async fn build_submit_handler(
     State(state): State<ApiState>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    known: Option<axum::Extension<super::api::KnownMembers>>,
     body: String,
 ) -> Response {
     // Submitting a build is a Deployer action (AUTH2).
@@ -1626,7 +1794,7 @@ pub async fn build_submit_handler(
     {
         return resp;
     }
-    let request = match parse_build_request(&body) {
+    let mut request = match parse_build_request(&body) {
         Ok(request) => request,
         Err(resp) => return resp,
     };
@@ -1724,31 +1892,43 @@ pub async fn build_submit_handler(
         }
     }
 
-    if local_buildah_available().await {
-        return accept_build(&state, request).await;
+    // `None` is a Buildah that didn't answer in time, which isn't one that
+    // is absent: a peer may still take the build, and if none can, the error
+    // says which of the two it was.
+    let probe = &state.build.probe;
+    let local = probe_buildah(&probe.program, probe.deadline).await;
+    if local == Some(true) {
+        return accept_build(&state, known.as_deref(), request).await;
     }
 
     // Delegate to a capable peer, trying each candidate in turn (D18).
-    let candidates = match (&state.membership, &state.aggregated_rx) {
-        (Some(membership), Some(aggregated_rx)) => {
-            let members = membership.read().await.clone();
-            find_peer_builders(
-                &members,
-                &aggregated_rx.borrow(),
-                state.node_name.as_deref(),
-                &state.cluster_http,
-                state.registry_port,
-            )
-        }
-        _ => Vec::new(),
+    // Ask the nodes themselves: their state reports reach only the leader,
+    // and any node may take a build (#3442).
+    let answers = ask_nodes(&state, known.as_deref()).await;
+    let candidates = match &state.membership {
+        Some(membership) => find_peer_builders(
+            &membership.read().await,
+            |node| answers.can_build(node),
+            state.node_name.as_deref(),
+            &state.cluster_http,
+            state.registry_port,
+        ),
+        None => Vec::new(),
     };
     if candidates.is_empty() {
+        let error = match local {
+            None => silent_builder_error(probe.deadline),
+            Some(_) => no_builder_error(&answers.unheard()),
+        };
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": NO_BUILDER_ERROR })),
+            Json(serde_json::json!({ "error": error })),
         )
             .into_response();
     }
+
+    let platforms = answers.platforms_for(&request.spec);
+    request.spec.platform.clone_from(&platforms.platforms);
 
     let mut last_error = String::new();
     for candidate in candidates {
@@ -1819,11 +1999,7 @@ pub async fn build_submit_handler(
             repository: crate::pickle::build::destination_repository(&request.spec).ok(),
         };
         return match register_build_record(&state, record).await {
-            Ok(build_id) => (
-                StatusCode::ACCEPTED,
-                Json(serde_json::json!({ "build_id": build_id })),
-            )
-                .into_response(),
+            Ok(build_id) => accepted(build_id, platforms),
             Err(e) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
@@ -1848,6 +2024,7 @@ pub async fn build_submit_handler(
 pub async fn build_run_handler(
     State(state): State<ApiState>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    known: Option<axum::Extension<super::api::KnownMembers>>,
     body: String,
 ) -> Response {
     let request = match parse_build_request(&body) {
@@ -1871,16 +2048,23 @@ pub async fn build_run_handler(
     if let Err(resp) = crate::sesame::auth::require_system(auth.as_deref()) {
         return resp;
     }
-    if !local_buildah_available().await {
+    let probe = &state.build.probe;
+    let refusal = match probe_buildah(&probe.program, probe.deadline).await {
+        Some(true) => None,
+        Some(false) => Some("buildah is not on this node's PATH".to_string()),
+        None => Some(format!(
+            "buildah on this node didn't answer within {} s",
+            probe.deadline.as_secs()
+        )),
+    };
+    if let Some(error) = refusal {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": "buildah is not on this node's PATH"
-            })),
+            Json(serde_json::json!({ "error": error })),
         )
             .into_response();
     }
-    accept_build(&state, request).await
+    accept_build(&state, known.as_deref(), request).await
 }
 
 /// `POST /v1/build/track`: leader-side durable tracking for builds
@@ -1932,8 +2116,25 @@ pub async fn build_track_handler(
     }
 }
 
-/// Register + spawn a local build; answer 202 with the id.
-async fn accept_build(state: &ApiState, request: BuildSubmitRequest) -> Response {
+/// 202 with the build's id and the platforms it builds for.
+fn accepted(build_id: u64, platforms: PlatformChoice) -> Response {
+    (
+        StatusCode::ACCEPTED,
+        Json(BuildAccepted {
+            build_id,
+            platforms,
+        }),
+    )
+        .into_response()
+}
+
+/// Register + spawn a local build; answer 202 with the id and the
+/// platforms, which the cluster chooses when the spec names none.
+async fn accept_build(
+    state: &ApiState,
+    known: Option<&super::api::KnownMembers>,
+    mut request: BuildSubmitRequest,
+) -> Response {
     // Validate the context digest before it is ever used to build a path
     // (JOB2): `context_digest` reaches `run_build` from a peer over
     // `/v1/build/run` and is interpolated into a temp directory. A digest
@@ -1958,6 +2159,9 @@ async fn accept_build(state: &ApiState, request: BuildSubmitRequest) -> Response
         )
             .into_response();
     }
+
+    let platforms = platforms_for(state, known, &request.spec).await;
+    request.spec.platform.clone_from(&platforms.platforms);
 
     let record = BuildRecord {
         name: request.name.clone(),
@@ -1986,11 +2190,7 @@ async fn accept_build(state: &ApiState, request: BuildSubmitRequest) -> Response
         build_id,
         BuildRunnerContext { api: state.clone() },
     ));
-    (
-        StatusCode::ACCEPTED,
-        Json(serde_json::json!({ "build_id": build_id })),
-    )
-        .into_response()
+    accepted(build_id, platforms)
 }
 
 /// Hold a scoped caller to the build's destination repository: a token
@@ -2081,8 +2281,6 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::reporting::aggregator::AggregatedState;
-    use crate::reporting::types::{ResourceUsage, StateReport};
 
     // --- Persistent build-signer (JOB7 follow-up) ---
 
@@ -2420,6 +2618,84 @@ mod tests {
         assert_ne!(a.path(), b.path(), "same build id must not share a dir");
     }
 
+    /// What a build whose `buildah` is this shell script reports.
+    #[cfg(unix)]
+    async fn failure_of(script: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("buildah");
+        std::fs::write(&shim, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = toml::from_str("context = \".\"\ndestination = \"pickle://web:v1\"").unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let mut job = crate::pickle::build::execute_build(&spec, &digest, None).unwrap();
+        job.build_cmd[0] = shim.to_string_lossy().into_owned();
+        run_buildah_stages(
+            &job,
+            dir.path(),
+            &dir.path().join("oci"),
+            &BuildSettings::with_timeout(30),
+        )
+        .await
+        .unwrap_err()
+    }
+
+    /// A compiler prints its errors on stdout as often as on stderr, and
+    /// Buildah says which step failed on stderr, last. The report keeps
+    /// both, in the order they were printed (#3377).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_build_reports_the_end_of_both_streams_in_order() {
+        let reason = failure_of(
+            "echo 'STEP 2/2: RUN tsc'; echo 'warning: old config' >&2; \
+             echo 'page.ts: type error'; echo 'Error: building at STEP \"RUN tsc\"' >&2; exit 1",
+        )
+        .await;
+        assert_eq!(
+            reason,
+            "buildah build failed (exit status: 1):\nSTEP 2/2: RUN tsc\nwarning: old config\npage.ts: type error\n\
+             Error: building at STEP \"RUN tsc\""
+        );
+    }
+
+    /// Nobody can delete a line from the node's log, and it isn't separated
+    /// by namespace, so what a build printed stays out of it (#3377).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_build_leaves_its_output_out_of_the_nodes_log() {
+        let reason = failure_of("echo token=hunter2; echo oops >&2; exit 3").await;
+        assert!(reason.contains("token=hunter2\noops"), "{reason}");
+        assert_eq!(
+            failure_log_line(7, "web", &reason),
+            "bun: build 7 (web) failed: buildah build failed (exit status: 3); \
+             the build's status has the output"
+        );
+        assert_eq!(
+            failure_log_line(7, "web", "context read failed: reset"),
+            "bun: build 7 (web) failed: context read failed: reset"
+        );
+    }
+
+    /// The reason is kept in the council with the build, so a build that
+    /// prints a lot can't make it big.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_build_keeps_only_the_last_lines() {
+        let reason =
+            failure_of("i=0; while [ $i -lt 500 ]; do i=$((i+1)); echo line $i; done; exit 1")
+                .await;
+        let lines: Vec<&str> = reason.lines().skip(1).collect();
+        assert_eq!(lines.len(), FAILURE_LINES);
+        assert_eq!(lines.last(), Some(&"line 500"));
+        assert_eq!(lines.first(), Some(&"line 461"), "{reason}");
+
+        let long =
+            failure_of("head -c 300000 /dev/zero | tr '\\0' x; echo; echo the end; exit 1").await;
+        assert!(long.len() <= FAILURE_BYTES + 100, "{}", long.len());
+        assert!(long.ends_with("x\nthe end"), "{}", &long[long.len() - 40..]);
+    }
+
     /// JOB6: a Buildah run that outlives its timeout is killed along with
     /// its children. A shell shim backgrounds a long `sleep` (a
     /// grandchild), records its pid, and waits; after `run_bounded`
@@ -2700,32 +2976,44 @@ mod tests {
         );
     }
 
-    fn report(node: &crate::meat::NodeId, has_buildah: bool) -> StateReport {
-        StateReport {
-            node_id: node.clone(),
-            timestamp: std::time::SystemTime::UNIX_EPOCH,
-            running_apps: vec![],
-            cached_specs: vec![],
-            rollouts: Vec::new(),
-            resource_usage: ResourceUsage::default(),
-            event_log: vec![],
-            has_buildah,
-            job_reservations: Default::default(),
-            capacity_refusals: Vec::new(),
-        }
+    /// A Buildah that hangs can't hold the request that asked about it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hanging_buildah_is_given_up_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let program = directory.path().join("buildah");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let answer = probe_buildah(&program, std::time::Duration::from_millis(200)).await;
+        assert_eq!(answer, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        let missing = directory.path().join("gone");
+        assert_eq!(
+            probe_buildah(&missing, BUILDAH_PROBE_TIMEOUT).await,
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fresh_buildah_answer_is_reused_and_an_old_one_is_not() {
+        let last = LastAnswer::new(None);
+        assert_eq!(last_answer_or(&last, async { None }).await, None);
+        let answer = last_answer_or(&last, async { Some(true) }).await;
+        assert_eq!(answer, None, "the last answer stands, a timeout included");
+        let ttl = std::time::Duration::from_millis(CAPABILITY_TTL_MILLIS);
+        let old = std::time::Instant::now().checked_sub(ttl).unwrap();
+        *last.lock().await = Some((old, None));
+        let answer = last_answer_or(&last, async { Some(true) }).await;
+        assert_eq!(answer, Some(true));
     }
 
     #[test]
     fn peer_builder_selection_prefers_capable_non_self() {
         let builder = crate::meat::NodeId("builder".to_string());
         let plain = crate::meat::NodeId("plain".to_string());
-        let mut aggregated = AggregatedState::default();
-        aggregated
-            .reports
-            .insert(builder.clone(), report(&builder, true));
-        aggregated
-            .reports
-            .insert(plain.clone(), report(&plain, false));
+        let can_build = |node: &str| node == "builder";
 
         let members = vec![
             super::super::api::NodeMembershipInfo {
@@ -2743,7 +3031,7 @@ mod tests {
         ];
 
         let http = crate::cluster::ClusterHttp::plaintext();
-        let builders = find_peer_builders(&members, &aggregated, Some("plain"), &http, 5050);
+        let builders = find_peer_builders(&members, can_build, Some("plain"), &http, 5050);
         assert_eq!(
             builders,
             vec![PeerBuilder {
@@ -2755,7 +3043,7 @@ mod tests {
         );
 
         // The capable node itself is excluded — "peer" means peer.
-        let builders = find_peer_builders(&members, &aggregated, Some("builder"), &http, 5050);
+        let builders = find_peer_builders(&members, can_build, Some("builder"), &http, 5050);
         assert!(builders.is_empty());
     }
 
@@ -2764,7 +3052,7 @@ mod tests {
     // and it has to say why and name the two ways out.
     #[test]
     fn a_cluster_with_no_builder_names_the_ways_out() {
-        let message = NO_BUILDER_ERROR;
+        let message = no_builder_error(&[]);
         assert!(message.starts_with("no builder available: "), "{message}");
         assert!(message.contains("Buildah"), "{message}");
         assert!(!message.contains("never"), "{message}");
@@ -2790,9 +3078,10 @@ mod tests {
             "{}",
             chapter.file
         );
-        assert!(NO_BUILDER_ERROR.contains("under Pushing with docker, podman, skopeo or crane"));
+        let message = no_builder_error(&["node-2"]);
+        assert!(message.contains("under Pushing with docker, podman, skopeo or crane"));
         // relish prints the body as it comes, JSON and all, where a double
         // quote would show escaped.
-        assert!(!NO_BUILDER_ERROR.contains('"'));
+        assert!(!message.contains('"'), "{message}");
     }
 }

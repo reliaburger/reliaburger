@@ -417,7 +417,7 @@ pub fn data_schema(command: CommandName) -> Option<Value> {
         }
         CommandName::Proposals => Some(schema_of::<propose::ProposalsData>()),
         CommandName::Status => Some(schema_of::<crate::relish::status_cmd::StatusData>()),
-        CommandName::Apply => Some(schema_of::<crate::relish::apply_wait::ApplyWaitData>()),
+        CommandName::Apply => Some(schema_of::<crate::relish::apply_build::ApplyData>()),
         CommandName::Exec => Some(schema_of::<crate::relish::commands::ExecReport<'static>>()),
         CommandName::SetupRemove => Some(schema_of::<
             crate::relish::quickstart::server_removal::RemoveData,
@@ -743,15 +743,16 @@ mod tests {
         // back under 192 KiB. `fault list` (#2846) took it to 198,710
         // bytes, so the bounded call is 200 KiB. The `archive_manifest`
         // origin (#2115), repeated in every command's schema, took it to
-        // 204,737, so it's 208 KiB.
+        // 204,737, and `apply --build` (#3377), with its second answer and
+        // the `build_output` origin, to about 215,500, so it's 216 KiB.
         let rendered = run(
-            &parse("agent schema --max-bytes 212992").unwrap(),
+            &parse("agent schema --max-bytes 221184").unwrap(),
             "relish agent schema",
         )
         .await;
         assert_eq!(rendered.exit, ExitStatus::Answered);
         let value = json_of(&rendered);
-        assert_eq!(value["truncated"], false, "the whole schema fits 208 KiB");
+        assert_eq!(value["truncated"], false, "the whole schema fits 216 KiB");
         let names: Vec<&str> = value["data"]["commands"]
             .as_array()
             .unwrap()

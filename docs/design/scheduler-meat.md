@@ -296,6 +296,9 @@ pub struct DeployConfig {
     pub health_timeout: Duration,
     /// Automatically revert on health check failure.
     pub auto_rollback: bool,
+    /// Give up on a replacement after this many failed probes in a row;
+    /// `None` waits out the health wait.
+    pub max_failed_probes: Option<u32>,
 }
 
 impl Default for DeployConfig {
@@ -307,6 +310,7 @@ impl Default for DeployConfig {
             drain_timeout: Duration::from_secs(30),
             health_timeout: Duration::from_secs(60),
             auto_rollback: true,
+            max_failed_probes: None,
         }
     }
 }
@@ -713,6 +717,8 @@ A managed volume lives on one node, so placement follows the data. Desired state
 
 The same rule keeps a *running* volume app where it is. For an app without a volume, a placement on a node that reported not ready, was cordoned for a reason that moves work (an OS rollout's) or left the cluster is replaced elsewhere (a drain surges it instead, §7.7); a cordon for any other reason leaves it where it is, and so is one on a node whose reports went stale, once the stale-node grace runs out (§7.5). "Not ready" means a critical subsystem failed, is being rebuilt, or hasn't come up within the stale-node grace: a node whose only waiting subsystems are in their first start (a Bun that just restarted or exec'd into an upgrade) counts as unheard, keeps its placements and takes nothing new (#1449). For a fixed-replica app with a managed volume (`keeps_volume_home`), the placement holds whatever the node is doing until the node is decommissioned or the app's `required` labels stop matching it, including for each replica of a multi-replica app. Moving it would restart it on an empty volume while its data sits on the node it left.
 
+A node's labels arrive only in its own gossip, so a node another member has just told the leader about has none yet. Comparing them with an app's `required` list then gives *unknown*, not *different* (`NodeLabels::compare`, #3454). Unknown never stops, moves or releases anything: a volume app waits for its home, and a placed replica, a daemon set's copy and a standby stay. It does keep the node out of new placements that require a label. The app's evidence then carries `volume_home_unheard`, with the node and for how many seconds its labels have been missing.
+
 While an app waits for a home that is out of the cluster, the council's per-app evidence (`GET /v1/diagnostics/apps`) carries `volume_home_away`, the node it waits for. `relish status`, `relish inspect` and the dashboard show it, and `relish wtf` reports a critical `volume-home-away` finding naming the node and the decommission command.
 
 After a council recovery the record can name a home that came back under its old name on an empty disk, as the first machine of a clean-machine restore does. Entering the recovery epoch holds every volume app's homes (`DesiredState::volume_holds`, #3309); the leader marks the app's assignment to a held home `existing_volumes_only`, and that node starts it only on volumes its provisioning records show it already has. A home that kept its disk runs the app as before; one that didn't leaves it unstarted, and `relish wtf` reports `volume-held-after-recovery`. `relish stop` and `relish delete` lift the hold, and the leader ends it (`VolumeHoldsReleased`) once the node reports the app running or is no longer the app's home. Daemon sets aren't held: they have no home.
@@ -900,7 +906,10 @@ share of an app, and the leader decides which nodes may start a new version.
 again until it answers `Done`:
 
 1. `StartNew`: start a replacement, wait for its health check (up to
-   `health_timeout`) and publish it as a backend.
+   `health_timeout`, or until `max_failed_probes` in a row have failed, if
+   the app sets it) and publish it as a backend. The worker notes each probe
+   to the agent loop, so the replacement's status carries the check it's
+   failing (`RolloutCheck`, #3375).
 2. `RetireOld`: drain an old instance (up to `drain_timeout`) and stop it.
 
 `max_surge` caps how far above the target the total may go, which decides

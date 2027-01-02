@@ -63,7 +63,7 @@ fn idle_node(name: &str) -> SchedulerNodeState {
         node_id: NodeId::new(name),
         allocatable: Resources::new(4_000, 8 << 30, 0),
         allocated: Resources::default(),
-        labels: Default::default(),
+        labels: std::collections::BTreeMap::new().into(),
         ready: true,
         cordoned: false,
         capabilities: NodeCapabilities::container_runtime(),
@@ -227,11 +227,14 @@ impl Leader {
         };
         let now = tokio::time::Instant::now();
         let mut reports = crate::reporting::aggregator::AggregatedState {
+            news: 0,
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: Default::default(),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: Default::default(),
             readiness: Default::default(),
         };

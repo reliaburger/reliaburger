@@ -1,4 +1,4 @@
-.PHONY: build test warm-executables test-cargo test-doc test-slow test-images test-linux linux-root test-rootless-runc test-cluster test-failover-bridge test-acme test-hollow test-upgrade test-upgrade-node test-upgrade-cluster test-apple test-standard-clients test-gym test-gym-user test-gpu test-s3 test-ci-scripts check-ignored coverage check fmt lint lint-macos audit outdated clean pdf loc help bench bench-large ci ci-bench rollout-demo gitops-demo observability-demo kubernetes-demo toml-demo reference-commands agent-docs bench-task-arrays fuzz-tools fuzz-build fuzz-smoke fuzz-corpus-check fuzz-corpus-seed coverage-html test-macos mcp-registry-publish features-page
+.PHONY: build test warm-executables test-cargo test-doc test-slow test-images test-linux linux-root test-rootless-runc test-cluster test-failover-bridge test-acme test-hollow test-upgrade test-upgrade-node test-upgrade-cluster test-apple test-standard-clients test-gym test-gym-user test-gpu test-s3 test-ci-scripts check-planted check-ignored coverage check fmt lint lint-macos audit outdated clean pdf loc help bench bench-large ci ci-bench rollout-demo gitops-demo observability-demo kubernetes-demo toml-demo reference-commands agent-docs bench-task-arrays fuzz-tools fuzz-build fuzz-smoke fuzz-corpus-check fuzz-corpus-seed coverage-html test-macos mcp-registry-publish features-page
 
 CARGO = cargo
 NEXTEST_PROFILE ?= default
@@ -365,7 +365,7 @@ kubernetes-demo: build ## Demo Kubernetes YAML import/export round-trip
 toml-demo: build ## Demo config tooling (lint, fmt, compile, diff)
 	./scripts/relish-toml-demo.sh
 
-test-ci-scripts: ## Test the CI scripts: job selection, ignored-test owners, filter test names and JUnit keeping, the agent gym's scorer and runner, the website's agent recordings, the appliance image's scripts and the test-image mirror
+test-ci-scripts: ## Test the CI scripts: job selection, ignored-test owners, filter test names and JUnit keeping, the agent gym's scorer and runner, the website's agent recordings, the appliance image's scripts, the test-image mirror and the planted bugs
 	python3 scripts/release/require_python.py
 	$(TMP_GUARD) python3 -m unittest discover -s scripts/ci -p 'test_*.py'
 	python3 scripts/ci/filter_names.py
@@ -374,6 +374,12 @@ test-ci-scripts: ## Test the CI scripts: job selection, ignored-test owners, fil
 	$(TMP_GUARD) python3 -m unittest discover -s scripts/record -p 'test_*.py'
 	$(TMP_GUARD) python3 -m unittest discover -s image/tests -p 'test_*.py'
 	$(TMP_GUARD) python3 -m unittest discover -s scripts/test-images -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s scripts/torture -p 'test_*.py'
+
+# Builds in a worktree beside this checkout, never in it. A Makefile override
+# such as PLANTED_FLAGS='--cargo "cargo +1.98.0"' reaches the script.
+check-planted: ## Check that every planted bug in scripts/torture/planted still compiles (several cargo checks)
+	python3 scripts/torture/planted.py compile $(PLANTED_FLAGS)
 
 check-ignored: ## Fail when an #[ignore] reason names no gate, script, fixture parent or issue
 	python3 scripts/ci/ignored_owners.py reasons

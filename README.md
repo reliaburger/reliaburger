@@ -11,7 +11,7 @@ The whole container platform in one binary, designed for AI agents to install,
 operate, debug and improve. The platform team you need, in a box.
 <!-- hero:end -->
 
-**Status:** 0.4.2 was released on 31 December 2026: "When a node dies", with a standby copy of a volume app on a second node and failover onto it when its node dies, losing no more than the app's stated window, restore from the object store onto any node, and recovery rehearsals. 0.4.3, next, gets a deploy its verdict in a second ([roadmap](docs/roadmap.md)). Until 1.0.0, Reliaburger is good enough for home labs and dev clusters, not for production ([what 1.0.0 requires](docs/1.0.md)).
+**Status:** 0.4.2 was released on 31 December 2026: "When a node dies", with a standby copy of a volume app on a second node and failover onto it when its node dies, losing no more than the app's stated window, restore from the object store onto any node, and recovery rehearsals. 0.4.3, next, has a deploy say whether it worked sooner, and name a failing health check while it fails ([roadmap](docs/roadmap.md)). Until 1.0.0, Reliaburger is good enough for home labs and dev clusters, not for production ([what 1.0.0 requires](docs/1.0.md)).
 
 ## Five minutes, zero to cluster
 

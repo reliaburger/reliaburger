@@ -432,7 +432,7 @@ impl RuncGrill {
                 .image_store
                 .pull_and_unpack(&spec.root.path)
                 .await
-                .map_err(GrillError::ImagePull)?;
+                .map_err(|error| GrillError::from_image(instance, error))?;
             // The image's STOPSIGNAL (#1309). One Reliaburger can't send
             // doesn't stop the launch: the stop sends SIGTERM, and the
             // grace's force-kill still ends it.
@@ -2233,6 +2233,12 @@ mod tests {
             rootless_network: None,
             sidecar_restarts: None,
         };
+        // A terminal exec's process spec that a Bun killed mid-session left
+        // behind (#3334). The owner ended that session when Bun died.
+        let leftover = bundle_base
+            .join(&id.0)
+            .join("exec-process-left-by-a-dead-bun.json");
+        std::fs::write(&leftover, b"{\"env\":[\"DB_PASSWORD=hunter2\"]}").unwrap();
         drop(original); // A Bun exec/process death drops the child handle only.
 
         let adopter = RuncGrill::new(bundle_base, image_store, false, state_dir, test_owner())
@@ -2240,6 +2246,10 @@ mod tests {
             .with_dns_nameserver(gateway);
         let adopted_sources = adopter.dns_source_namespaces();
         assert!(adopter.adopt(&id, &record).await.unwrap());
+        assert!(
+            !leftover.exists(),
+            "adoption sweeps a dead Bun's exec specs"
+        );
         assert_eq!(adopter.container_ip(&id).await, Some(container_ip));
         assert_eq!(
             adopted_sources.borrow().namespace(container_ip.into()),
@@ -2534,11 +2544,20 @@ mod tests {
         // Still granted: nothing changes.
         grill.owned_confirm_writer_lease(&id).await.unwrap();
         assert!(!processes_marked(&format!("{app}-marker")).is_empty());
-        // The revoke that raced the start cleared the book.
-        crate::moves::writer_lease::book().revoke(&crate::moves::Replica {
+        let replica = crate::moves::Replica {
             app: crate::meat::types::AppId::new(app, "default"),
             ordinal: 0,
-        });
+        };
+        // #3359: a placement poll that leaves it out for a pass, while the
+        // leader still grants it, ends nothing.
+        let book = crate::moves::writer_lease::book();
+        let now = crate::onion::lease::boot_clock_ns();
+        book.place(&std::collections::BTreeMap::new(), now);
+        grill.owned_confirm_writer_lease(&id).await.unwrap();
+        assert!(!processes_marked(&format!("{app}-marker")).is_empty());
+        book.place(&[(replica.clone(), 0)].into_iter().collect(), now);
+        // The revoke that raced the start cleared the book.
+        book.revoke(&replica);
         let refused = grill
             .owned_confirm_writer_lease(&id)
             .await

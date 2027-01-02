@@ -416,8 +416,10 @@ what people read never goes back. A note doesn't move `changed_at`: only
 `Progress` and `Alive`, which carry proof of pace, may, or a note would
 keep a stalled move alive past the cap. The record over a leader's answer
 from its watch: it costs a Raft entry per moving replica every half minute,
-and in return every node can answer `GET /v1/moves` and the drain status,
-and a new leader doesn't start the story again.
+and in return a new leader doesn't start the story again. `GET /v1/moves` is
+a leader read (#3367): any other node forwards it, and answers 503 when no
+leader can. A node outside the council has no records of its own, and an empty
+list would tell a restore that the app had never moved.
 
 Each node checks, before the source stops anything, that it can carry the
 move (`MoveGuard::vet`, before `admit` in every pass): a source serves only
@@ -442,7 +444,8 @@ the switch (`moves::serving::switch_owed`). Staging no move owes any more
 placed elsewhere after release, or the app was deleted and made again) is
 set aside as `<volume>.move-orphan-<id>` with a plain-directory record (it
 may be incomplete: an import can stop part-way), so
-it never blocks a deploy, `relish volumes` lists it, and `relish volumes
+it never blocks a deploy, `relish volumes` lists it (as orphaned, with a
+reason that names the move, read back from the path), and `relish volumes
 delete` removes it. Nothing is deleted on its own: it may be the only copy
 left of a move that went wrong. A source's tombstone carries the volume's
 record too, so it is listed and deletable the same way.
@@ -536,7 +539,11 @@ aren't carried yet either.
    from the wall clock, which an appliance may move forwards by years at
    its first time sync. A crash between the rename and the ledger's save
    leaves a tombstone the ledger never heard of: it is never removed on its
-   own, and `relish volumes` lists it for an operator. The removal is refused, and tried again on
+   own, and `relish volumes` lists it for an operator. `relish wtf` warns
+   about a tombstone whose move the council's list has as released or
+   waiting for recovery (`move-tombstone-kept`, #3189); it reads the list,
+   not the node's ledger, so a tombstone whose record has left the list, or
+   one the ledger never heard of, gets no warning. The removal is refused, and tried again on
    the next pass, while an instance of the app runs on the node, as
    `relish volumes delete` is.
 5. **Claims.** While a move holds its replica, `relish volumes delete` and
@@ -701,9 +708,16 @@ fence keeps its entries, rather than emptying itself twice. A recovery always
 draws a new recovery id, so a new council never names one the fence has
 left. An old one can come back, though: two survivors recovered at one epoch
 (#694), with the node polling the loser first. So a lagging answer is given
-`STALE_REBIND_AFTER` (30) polls, about a minute, to clear. After that many in
-a row the node follows the council it's told about, with `MoveFence::rebind`,
-which drops the fence's entries as any change of council does. That's only
+`STALE_REBIND_AFTER` (60 s) to clear. After hearing one such council, and
+nothing else, for that long, the node follows it, with `MoveFence::rebind`,
+which drops the fence's entries as any change of council does. The 60 s is
+time spent hearing answers
+([#3448](https://github.com/reliaburger/reliaburger/issues/3448)): each one
+adds the gap since the one before, at most two poll intervals (4 s). A node
+that stalls for a minute and then polls in a burst has heard one moment of
+the leader, and that adds up to seconds. The gaps are measured on the boot
+clock, as the writer lease is, so a suspended machine is a stall like any
+other. Another council's answer starts the count again. Following is only
 for a generation no order settles: another root, or an equal epoch with
 another recovery id. A generation `fence::provably_older` than the bound one
 (the same root and a lower recovery epoch, or the same root, epoch and

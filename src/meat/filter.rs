@@ -369,6 +369,10 @@ pub enum NodeRefusal {
     /// It's cordoned.
     #[error("it's cordoned, so it takes no new work")]
     Cordoned,
+    /// The app requires a label, and the node hasn't said yet which it has:
+    /// it has just come back, or this leader has just started (#3454).
+    #[error("it hasn't said yet which labels it has; try again in a few seconds")]
+    LabelsUnheard,
     /// It lacks a `required` placement label.
     #[error("it lacks the required label {0}")]
     MissingLabel(String),
@@ -418,12 +422,17 @@ pub fn node_refusal(
     if node.cordoned {
         return Some(NodeRefusal::Cordoned);
     }
-    if let Some((key, value)) = requirements
-        .labels
-        .iter()
-        .find(|(key, value)| node.labels.get(*key) != Some(*value))
-    {
-        return Some(NodeRefusal::MissingLabel(format!("{key}={value}")));
+    if !requirements.labels.is_empty() {
+        let Some(labels) = node.labels.heard() else {
+            return Some(NodeRefusal::LabelsUnheard);
+        };
+        if let Some((key, value)) = requirements
+            .labels
+            .iter()
+            .find(|(key, value)| labels.get(*key) != Some(*value))
+        {
+            return Some(NodeRefusal::MissingLabel(format!("{key}={value}")));
+        }
     }
     if !runs_its_kind(node, requirements) {
         return Some(NodeRefusal::NoContainerRuntime);
@@ -498,7 +507,7 @@ mod tests {
             node_id: NodeId::new(name),
             allocatable: Resources::new(cpu, mem, 0),
             allocated: Resources::default(),
-            labels,
+            labels: labels.into(),
             ready,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),

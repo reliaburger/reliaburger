@@ -4,7 +4,9 @@
 [app.web]
 script = """
 echo "web v2: starting"
+@TESTAPP@ --mode healthy --port @APP_PORT@ >/dev/null 2>&1 &
 sleep 5
+kill $!
 echo "web v2: fatal: DATABASE_URL is not set" >&2
 exit 1
 """

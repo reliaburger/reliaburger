@@ -19,9 +19,14 @@ For each app the assessment has a loss entry for that node:
 
 - `serving: keeps`, but the app had no ready instance in two reads in a row:
   the assessment was optimistic, and that fails.
-- `replacement: restored` (or `not_needed`), the node stayed down for
-  REPLACE_AFTER, and the app ended below its count before: optimistic,
-  fails.
+- `replacement: restored`, the node stayed down for REPLACE_AFTER, and the
+  app ended below its count before: optimistic, fails.
+- `replacement: not_needed` is a daemon set's: one copy per node, so the
+  lost node's copy goes with it and nothing replaces it. The app may end
+  one below its count before; below that (a survivor's copy gone too) is
+  optimistic and fails. The 0.4.2 gate held daemon sets to their whole
+  count and failed all twelve of the soak's for a loss they survived as
+  predicted (#3388).
 - `council_keeps_quorum: true`, and the cluster had no leader in two reads
   in a row past QUORUM_GRACE: fails.
 - `serving: stops` but the app kept serving, or a replacement predicted to
@@ -71,6 +76,12 @@ def loss_for(app, node):
     return None
 
 
+def copies_on(app, node):
+    """How many of a daemon set's copies ran on NODE: one if the assessment
+    placed it there. Nothing replaces those (`not_needed`, #3388)."""
+    return 1 if node in (app.get("nodes") or ()) else 0
+
+
 def two_in_a_row(samples, test):
     """Whether TEST holds for two consecutive samples."""
     hits = [bool(test(sample)) for sample in samples]
@@ -104,9 +115,13 @@ def judge_loss(loss):
             pessimistic.append(f"{key}: predicted to stop without {node}, kept serving")
         last = (samples[-1].get("ready") or {}).get(key, 0) if samples else 0
         if lasted >= REPLACE_AFTER:
-            if replacement in ("restored", "not_needed") and last < before[key]:
+            if replacement == "restored" and last < before[key]:
                 optimistic.append(f"{key}: predicted {replacement} without {node}, ended at {last} of {before[key]} "
                                   f"after {lasted} s")
+            kept = before[key] - copies_on(app, node)
+            if replacement == "not_needed" and last < kept:
+                optimistic.append(f"{key}: predicted {replacement} without {node}, ended at {last} of the {kept} "
+                                  f"on the other nodes after {lasted} s")
             if replacement in WAITING and last >= before[key]:
                 pessimistic.append(f"{key}: predicted {replacement} without {node}, back at {last} of "
                                    f"{before[key]} after {lasted} s")

@@ -45,7 +45,7 @@ the QEMU lab first: the same steps, with the differences marked.
 |---|---|---|
 | Serving again after the cut | 300 s | 2 min dead in gossip, plus the start; the soak lane's limit |
 | Rows lost (`ex-db`) | at most 300 (5 min at one a second) | `max_loss = "5m"` |
-| Lines lost (`ex-ledger`) | at most 120 | `max_loss = "2m"` |
+| Lines lost (`ex-ledger`) | at most 180 | `max_loss = "3m"`, the shortest window from 0.4.3 (0.4.2's own run had `2m`, so 120) |
 | A standby holds a current copy again | 420 s after the failover with a third node to take it; 420 s after power returns with only two | the soak lane's limit |
 | Lines the old home wrote after the failover was decided | 0 | "no second writer" |
 | A cut-off home stops writing | within 60 s of its last lease renewal (40 to 60 s after the cable comes out) | the writer lease |

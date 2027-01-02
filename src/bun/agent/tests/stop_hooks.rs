@@ -83,13 +83,28 @@ fn lines(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// How a trapping script says it's ready, then idles.
+///
+/// bash (macOS's `/bin/sh` is bash 3.2) swaps its SIGINT trap for a handler
+/// of its own while it waits for a foreground command, and reads what that
+/// handler saw only as it reaps the command. A SIGINT that lands after the
+/// reap, before bash puts its trap back, is forgotten (#3328). So the script
+/// marks itself ready with a redirection, which runs no command, where
+/// `touch` ended just as the test sent its signal; and it idles in a
+/// one-second `sleep`, which the stop's group signal kills, so few commands
+/// end for a signal to land behind. Not `sleep & wait`: bash 3.2's `wait`
+/// crashed on a SIGINT once in 6,000 runs.
+fn ready_then_idle(ready: &Path) -> String {
+    format!(": > {}; while :; do sleep 1; done", ready.display())
+}
+
 /// A script that records each listed signal in `log` and exits 0 on it.
 fn trapping(log: &Path, ready: &Path) -> String {
     let log = log.display();
     format!(
         "for s in TERM INT QUIT; do trap \"echo $s >> {log}; exit 0\" $s; done; \
-         touch {ready}; while :; do sleep 0.05; done",
-        ready = ready.display()
+         {idle}",
+        idle = ready_then_idle(ready)
     )
 }
 
@@ -240,10 +255,9 @@ async fn a_stop_signal_bun_was_started_ignoring_still_reaches_the_workload() {
         };
         let name = &signal.name()["SIG".len()..];
         let script = format!(
-            "trap \"echo {name} >> {log}; exit 0\" {name}; touch {ready}; \
-             while :; do sleep 0.05; done",
+            "trap \"echo {name} >> {log}; exit 0\" {name}; {idle}",
             log = log.display(),
-            ready = ready.display()
+            idle = ready_then_idle(&ready)
         );
         started(&grill, &id, &workload(&script, policy.clone()), &ready).await;
 

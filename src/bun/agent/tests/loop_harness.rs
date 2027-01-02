@@ -464,6 +464,7 @@ fn clustered_agent(
         raft_metrics_rx: Some(council.raft().metrics()),
         council: Some(council),
         snapshot_rx,
+        report_wake: Default::default(),
         wrapping_ikm: Some([7; 32]),
         partition_blocklists: PartitionBlocklists::default(),
         crl_handle: Default::default(),
@@ -3137,8 +3138,7 @@ async fn a_health_change_waits_for_no_discovery_write_in_flight() {
         .handle_deploy_op(crate::bun::agent::deploy_ops::DeployOp::HealthProbeResult {
             instance_id: id.clone(),
             created_at,
-            status: Ok(crate::bun::health::HealthStatus::Unhealthy),
-            output: None,
+            report: Ok(crate::bun::health::HealthStatus::Unhealthy.into()),
         })
         .await;
     let took = probe.elapsed();
@@ -3345,8 +3345,7 @@ async fn probe_turn(
         .handle_deploy_op(crate::bun::agent::deploy_ops::DeployOp::HealthProbeResult {
             instance_id: id.clone(),
             created_at,
-            status: Ok(status),
-            output: None,
+            report: Ok(status.into()),
         })
         .await;
     agent.turn_deadline = None;
@@ -3821,6 +3820,257 @@ async fn a_restart_waits_for_its_slow_network_reference_write_instead_of_refusin
     // The replacement's publication may still be in flight (#1263).
     agent.settle_discovery_write().await;
     assert!(agent.journal_holds(&successor));
+}
+
+// ---- a start into a slot just given back (#3528) ----------------------------
+//
+// A network slot is given back in two steps: the runtime frees it, then a
+// later journal write forgets it. Between the two the runtime can hand the
+// same slot to another instance that is starting, while the journal still
+// names the old owner as `ReleaseAuthorised`.
+
+/// Two replicas of `web` with slots 7 and 8, and `web-0`'s release confirmed
+/// by the runtime but not yet forgotten by the journal. Returns `web-0`'s
+/// reference and the one `web-1` gets when it restarts into slot 7.
+async fn agent_with_a_slot_released_but_not_forgotten() -> (
+    TestAgent,
+    MockGrill,
+    tempfile::TempDir,
+    crate::grill::runc_intent::NetworkReference,
+    crate::grill::runc_intent::NetworkReference,
+) {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    let root = tempfile::tempdir().unwrap();
+    agent
+        .enable_fresh_discovery_ownership(&root.path().join("discovery"))
+        .await
+        .unwrap();
+    let released = original_test_network_reference();
+    grill.set_network_reference(released.clone()).await;
+    let predecessor = slot_reference("default__web-1", 'a', 8);
+    grill.set_network_reference(predecessor.clone()).await;
+    expect_complete(&drain_deploy(&mut agent, replicated("web", 2)).await);
+    // A restart retires the instance's earlier generation before it creates
+    // the next one: released and forgotten.
+    release_without_forgetting(&mut agent, &predecessor).await;
+    agent
+        .forget_released_discovery_reference(&predecessor)
+        .await
+        .unwrap();
+    release_without_forgetting(&mut agent, &released).await;
+    let successor = slot_reference("default__web-1", 'b', released.container_index);
+    (agent, grill, root, released, successor)
+}
+
+fn slot_reference(
+    instance: &str,
+    generation: char,
+    slot: u16,
+) -> crate::grill::runc_intent::NetworkReference {
+    serde_json::from_value(serde_json::json!({
+        "instance_id": instance,
+        "generation": generation.to_string().repeat(32),
+        "container_index": slot
+    }))
+    .unwrap()
+}
+
+/// Leave `reference` in the journal as a release the runtime has confirmed:
+/// its backend withdrawn and its phase `ReleaseAuthorised`.
+async fn release_without_forgetting(
+    agent: &mut TestAgent,
+    reference: &crate::grill::runc_intent::NetworkReference,
+) {
+    use crate::bun::discovery_owners::ReferencePhase;
+    let service = crate::onion::service_id::ServiceId::new("default", "web");
+    let instance = reference.instance_id.0.clone();
+    agent
+        .update_discovery_inventory(&service, |next| {
+            for owner in &mut next.services {
+                owner
+                    .entry
+                    .backends
+                    .retain(|backend| backend.instance_id != instance);
+                owner.executions.remove(&instance);
+            }
+            for owner in &mut next.references {
+                if owner.reference.instance_id.0 == instance {
+                    owner.phase = ReferencePhase::ReleaseAuthorised;
+                }
+            }
+        })
+        .await
+        .unwrap();
+}
+
+/// The race the gate met: the slot's old owner is released but not yet
+/// forgotten when another instance is given the slot. The start must wait,
+/// as it does for a slow journal write, and go ahead once the old owner is
+/// forgotten. It used to be refused for good (#3528).
+#[tokio::test]
+async fn a_start_waits_for_a_slot_whose_release_is_not_yet_forgotten() {
+    use crate::bun::agent::discovery_ownership::Landing;
+    let (mut agent, _grill, _root, released, successor) =
+        agent_with_a_slot_released_but_not_forgotten().await;
+
+    let waiting = agent.persist_discovery_reference(&successor).await;
+    assert!(
+        matches!(waiting, Ok(Landing::InFlight)),
+        "a start into a slot whose release isn't forgotten yet must wait: {waiting:?}"
+    );
+    assert!(!agent.journal_holds(&successor));
+
+    // The old owner's forgetting doesn't wait for the newcomer.
+    agent
+        .forget_released_discovery_reference(&released)
+        .await
+        .unwrap();
+    let landed = agent.persist_discovery_reference(&successor).await;
+    assert!(matches!(landed, Ok(Landing::Landed)), "{landed:?}");
+    assert!(agent.journal_holds(&successor));
+}
+
+/// Both a deploy and a restart record the reference through
+/// `retain_network_reference`: it answers `StillRunning`, on which both ask
+/// again, and keeps the newcomer's hold rather than handing it back.
+#[tokio::test]
+async fn a_deploy_or_restart_asks_again_while_the_slot_is_being_given_back() {
+    let (mut agent, grill, _root, released, successor) =
+        agent_with_a_slot_released_but_not_forgotten().await;
+    grill.set_network_reference(successor.clone()).await;
+    let id = successor.instance_id.clone();
+    let spec = agent.launch_spec_of(&id);
+    // The restart retired the instance's earlier generation first.
+    agent.network_references.remove(&id);
+
+    let waiting = agent
+        .retain_network_reference(&id, spec.as_ref(), Ok(Some(successor.clone())))
+        .await;
+    assert!(
+        matches!(waiting, Err(BunError::StillRunning { .. })),
+        "{waiting:?}"
+    );
+    tokio::task::yield_now().await;
+    assert_eq!(
+        grill.network_reference(&id).await.unwrap(),
+        Some(successor.clone()),
+        "the waiting start's own hold was handed back"
+    );
+
+    agent
+        .forget_released_discovery_reference(&released)
+        .await
+        .unwrap();
+    agent
+        .retain_network_reference(&id, spec.as_ref(), Ok(Some(successor.clone())))
+        .await
+        .unwrap();
+    assert_eq!(agent.network_references.get(&id), Some(&successor));
+}
+
+/// A release that never finishes mustn't leave the start waiting in
+/// silence: after the patience runs out the start is refused, and the error
+/// names the slot and the instance still holding it.
+#[tokio::test]
+async fn a_start_gives_up_naming_the_slot_and_its_holder_when_the_release_never_finishes() {
+    use crate::bun::agent::discovery_ownership::Landing;
+    let (mut agent, _grill, _root, _released, successor) =
+        agent_with_a_slot_released_but_not_forgotten().await;
+    agent.slot_release_patience = std::time::Duration::from_millis(50);
+
+    let waiting = agent.persist_discovery_reference(&successor).await;
+    assert!(matches!(waiting, Ok(Landing::InFlight)), "{waiting:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let refused = agent
+        .persist_discovery_reference(&successor)
+        .await
+        .expect_err("the start waited past its patience");
+    let text = refused.to_string();
+    assert!(
+        text.contains("slot 7") && text.contains("default__web-0") && text.contains("release"),
+        "the refusal doesn't name the slot and its holder: {text}"
+    );
+    // A later start into the slot gets a fresh wait.
+    let again = agent.persist_discovery_reference(&successor).await;
+    assert!(matches!(again, Ok(Landing::InFlight)), "{again:?}");
+}
+
+/// A wait that was abandoned (the instance stopped, or moved on) mustn't
+/// count against a later start: another generation of the instance that is
+/// given the same slot gets its own full wait.
+#[tokio::test]
+async fn an_abandoned_wait_does_not_shorten_a_later_generations_wait() {
+    use crate::bun::agent::discovery_ownership::Landing;
+    let (mut agent, _grill, _root, _released, successor) =
+        agent_with_a_slot_released_but_not_forgotten().await;
+    agent.slot_release_patience = std::time::Duration::from_millis(50);
+
+    let waiting = agent.persist_discovery_reference(&successor).await;
+    assert!(matches!(waiting, Ok(Landing::InFlight)), "{waiting:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let later = slot_reference("default__web-1", 'c', successor.container_index);
+    let fresh = agent.persist_discovery_reference(&later).await;
+    assert!(
+        matches!(fresh, Ok(Landing::InFlight)),
+        "a new generation inherited an abandoned wait: {fresh:?}"
+    );
+}
+
+/// Retiring an instance ends its wait, so the map of waits doesn't grow.
+#[tokio::test]
+async fn retiring_an_instance_drops_its_wait_for_a_slot() {
+    use crate::bun::agent::discovery_ownership::Landing;
+    let (mut agent, _grill, _root, _released, successor) =
+        agent_with_a_slot_released_but_not_forgotten().await;
+    let waiting = agent.persist_discovery_reference(&successor).await;
+    assert!(matches!(waiting, Ok(Landing::InFlight)), "{waiting:?}");
+    assert!(
+        agent
+            .slot_release_waits
+            .contains_key(&successor.instance_id)
+    );
+
+    // Whatever the retirement itself answers, the wait is gone.
+    let _ = agent
+        .release_network_reference(&successor.instance_id, None)
+        .await;
+    assert!(
+        !agent
+            .slot_release_waits
+            .contains_key(&successor.instance_id)
+    );
+}
+
+/// Only a release in progress is waited for. A slot another instance still
+/// holds is a real conflict: refused at once, naming the slot and the holder.
+#[tokio::test]
+async fn a_start_into_a_slot_another_instance_still_holds_is_refused_at_once() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    let root = tempfile::tempdir().unwrap();
+    agent
+        .enable_fresh_discovery_ownership(&root.path().join("discovery"))
+        .await
+        .unwrap();
+    let held = original_test_network_reference();
+    grill.set_network_reference(held.clone()).await;
+    grill
+        .set_network_reference(slot_reference("default__web-1", 'a', 8))
+        .await;
+    expect_complete(&drain_deploy(&mut agent, replicated("web", 2)).await);
+    let successor = slot_reference("default__web-1", 'b', held.container_index);
+
+    let refused = agent
+        .persist_discovery_reference(&successor)
+        .await
+        .expect_err("a slot that is still held was given to another instance");
+    let text = refused.to_string();
+    assert!(
+        text.contains("slot 7") && text.contains("default__web-0"),
+        "the refusal doesn't name the slot and its holder: {text}"
+    );
+    assert!(agent.journal_holds(&held));
+    assert!(!agent.journal_holds(&successor));
 }
 
 // ---- every writer's own slow write (#1263) ---------------------------------

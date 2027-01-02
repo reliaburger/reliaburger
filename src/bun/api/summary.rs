@@ -98,7 +98,7 @@ pub(super) async fn gather_cluster_summary_for(
     let (local, (peers, unanswered), leader, members) = tokio::join!(
         local_node_summary(state, identity),
         peer_node_summaries(state),
-        leader_view_from_leader(state, directory),
+        leader_view_from_leader(state, directory, known),
         cluster_members(state, known),
     );
     let mut shares = vec![local];
@@ -158,11 +158,12 @@ pub(super) async fn node_summary_handler(
 pub(super) async fn leader_view_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
+    known: Option<axum::Extension<KnownMembers>>,
 ) -> Response {
     if let Err(response) = crate::sesame::auth::require_unscoped(auth.as_deref()) {
         return response;
     }
-    match local_leader_view(&state).await {
+    match local_leader_view(&state, known.as_deref()).await {
         Ok(view) => Json(view).into_response(),
         Err(error) => unavailable_response(error),
     }
@@ -179,7 +180,7 @@ pub(super) async fn cluster_capacity_handler(
     if let Err(response) = crate::sesame::auth::require_unscoped(auth.as_deref()) {
         return response;
     }
-    match leader_view_from_leader(&state, directory.as_deref()).await {
+    match leader_view_from_leader(&state, directory.as_deref(), None).await {
         Ok(LeaderView {
             capacity: Some(capacity),
             ..
@@ -210,6 +211,7 @@ pub(super) async fn cluster_members(
             .into_iter()
             .map(|member| crate::bun::agent::NodeStatus {
                 unreachable_since_unix_ms: None,
+                labels_unheard: member.labels.heard().is_none(),
                 node_id: member.info.node_id.0.clone(),
                 address: member.gossip_address.to_string(),
                 api_address: member.info.api_advertised.then_some(member.info.address),
@@ -217,7 +219,7 @@ pub(super) async fn cluster_members(
                 incarnation: member.incarnation,
                 is_council: false,
                 is_leader: false,
-                labels: member.labels,
+                labels: member.labels.heard().cloned().unwrap_or_default(),
             })
             .collect(),
         None => Vec::new(),
@@ -466,14 +468,15 @@ fn node_usage(store: &MayoStore) -> NodeUsage {
 async fn leader_view_from_leader(
     state: &ApiState,
     directory: Option<&LeaderDirectory>,
+    known: Option<&KnownMembers>,
 ) -> Result<LeaderView, String> {
     let Some(council) = &state.council else {
-        return local_leader_view(state).await;
+        return local_leader_view(state, known).await;
     };
     let leader_url =
         match super::upgrade::leader_base_url(state, council, directory, &HeaderMap::new()).await {
             Ok(url) => url,
-            Err(NoLeaderRoute::ThisNode) => return local_leader_view(state).await,
+            Err(NoLeaderRoute::ThisNode) => return local_leader_view(state, known).await,
             Err(NoLeaderRoute::Unknown) => return Err("no leader is known yet".to_string()),
             Err(other) => return Err(other.to_string()),
         };
@@ -505,9 +508,12 @@ async fn leader_view_from_leader(
 
 /// The leader's view, computed here. A clustered node that can't confirm
 /// it leads refuses: its desired state may be stale or empty.
-async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
+async fn local_leader_view(
+    state: &ApiState,
+    members: Option<&KnownMembers>,
+) -> Result<LeaderView, String> {
     let Some(council) = &state.council else {
-        let apps = gather_desired_apps(state, DesiredAppsSource::ForwardedRequest).await?;
+        let apps = gather_desired_apps(state, DesiredAppsSource::ForwardedRequest, members).await?;
         return Ok(LeaderView {
             capacity: None,
             apps,
@@ -540,7 +546,8 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
     };
     let mut live_names: HashSet<String> = live.iter().map(|node| node.0.clone()).collect();
     live_names.insert(local_node_name(state));
-    let apps = super::node_info::council_app_evidence(&desired, Some(&live_names));
+    let known = super::node_info::leader_knowledge(state, council, &desired, members).await;
+    let apps = super::node_info::council_app_evidence(&desired, Some(&live_names), &known);
     let capacity = state.aggregated_rx.as_ref().map(|reports| {
         let reports = reports.borrow();
         capacity_from_reports(&live_names, &reports, &desired.cordons)
@@ -621,6 +628,10 @@ pub(super) fn capacity_from_reports(
             gpu_total: usage.gpu_total,
             cordoned: !cordoned_by.is_empty(),
             cordoned_by,
+            report_age_ms: reports
+                .received_at
+                .get(&node)
+                .and_then(|received| u64::try_from(received.elapsed().as_millis()).ok()),
         });
     }
     capacity

@@ -124,7 +124,7 @@ class Summary(unittest.TestCase):
                                   capture_output=True, text=True, check=True).stdout
         self.assertIn('echo "$n $boot $run $(date +%s)" >> "$f"', manifest)
         self.assertIn("awk 'NF == 4 && length($4) == 10'", manifest)
-        self.assertIn('max_loss = "2m"', manifest)
+        self.assertIn('max_loss = "3m"', manifest)
 
 
 class Readers(unittest.TestCase):

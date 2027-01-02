@@ -35,6 +35,10 @@ pub const DISK_CRITICAL_PERCENT: u64 = 95;
 /// `acme-expiring`: critical with this little left before an ACME
 /// certificate expires.
 pub const ACME_CRITICAL_SECONDS: u64 = 7 * 24 * 60 * 60;
+/// `volume-home-unheard`: critical once a home's labels have been missing for
+/// this long (#3454). A node says what labels it has on its own first
+/// datagram, within seconds of the first news of it.
+pub const UNHEARD_LABELS_SECONDS: u64 = 60;
 /// `backup-failing`: no council backup exported for this many intervals.
 pub const BACKUP_STALE_INTERVALS: u64 = 3;
 /// `cpu-throttling`: how far back the stored throttling counters are read:
@@ -275,7 +279,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "drain-waiting",
         severities: WARNING,
-        meaning: "a node is draining (`relish drain`) and no other node can take a replacement for a replica the drain would move: a required label only that node has, no room elsewhere, or every other node cordoned or down. The replica keeps running where it is and moves by itself once a node can take it, so the drain can't finish until one can, or until `relish uncordon` gives it up; `relish drain --force` doesn't stop such a replica. It lists each waiting replica with the scheduler's reason. An OS rollout's drain never raises it",
+        meaning: "a node is draining (`relish drain`) and no other node can take a replacement for a replica the drain would move: a required label only that node has, no room elsewhere, or every other node cordoned or down. The replica keeps running where it is and moves by itself once a node can take it, so the drain can't finish until one can, until `relish drain --force` stops it (its app then runs short until the node is uncordoned), or until `relish uncordon` gives the drain up. `--force` stops what waits when it runs, so on a drain already forced the finding says to run it again. It lists each waiting replica with the scheduler's reason. An OS rollout's drain never raises it",
         thresholds: &[],
     },
     FindingKind {
@@ -287,7 +291,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "drain-forced-stops",
         severities: WARNING,
-        meaning: "a forced drain (`relish drain --force`) stopped replicas that couldn't move and holds them stopped, their data still on the node, until `relish uncordon`. It names their apps in `strands`, and the apps' own `no-backends` and `under-replicated` findings name it as their `cause`",
+        meaning: "a forced drain (`relish drain --force`) stopped replicas that couldn't move and holds them stopped until `relish uncordon`: ones whose data is still on the node, and ones no other node could take, whose apps run short meanwhile. It names their apps in `strands`, and the apps' own `no-backends` and `under-replicated` findings name it as their `cause`",
         thresholds: &[],
     },
     FindingKind {
@@ -299,7 +303,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "drain-move-released",
         severities: WARNING,
-        meaning: "a move off a draining or drained node was `released` after it activated (its target was lost, or `relish move resolve`) and nothing has moved the replica since. It doesn't hold the drain, which can report drained, but the copy the move set aside on the node may be the replica's last good one: the finding says where it was set aside, as `relish drain status` does, without having looked for it (`relish volumes` lists it if it's still there), and the node's disk should be kept until the replica runs healthy elsewhere",
+        meaning: "a move off a draining or drained node was `released` after it activated (its target was lost, or `relish move resolve`) and nothing has moved the replica since. It doesn't hold the drain, which can report drained, but the copy the move set aside on the node may be the replica's last good one: the finding says where it was set aside, as `relish drain status` does, without having looked for it (`relish volumes` lists it if it's still there), and the node's disk should be kept until you've checked the replica has its data elsewhere: it can run healthy on an empty volume, so `relish status` isn't the test",
         thresholds: &[],
     },
     FindingKind {
@@ -361,7 +365,13 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "volume-orphaned",
         severities: WARNING,
-        meaning: "a managed volume no app claims any more (its app was deleted, dropped it from its spec, or keeps its volume on another node) holds disk on its node until `relish volumes delete` removes it",
+        meaning: "a managed volume no app claims any more (its app was deleted, dropped it from its spec, or keeps its volume on another node) holds disk on its node until `relish volumes delete` removes it. A copy a move left half-moved on its target (`<volume>.move-orphan-<id>`) is one, and its reason names the move",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "move-tombstone-kept",
+        severities: WARNING,
+        meaning: "a node holds the tombstone of a move that didn't complete: the move was `released` after it activated or is `recovery-required`, so the node keeps the old copy until someone removes it, and it may be the replica's last good one. The finding names the move, the volume, its node and size, and the `relish volumes delete` command, for once you've checked the replica has its data: it can run healthy on an empty volume, so its health isn't the test. A failover's or a restore's tombstone says so, since it may hold writes the new copy doesn't have. A tombstone its node's drain already names (`drain-move-released`, `drain-move-unfinished`) isn't reported again",
         thresholds: &[],
     },
     FindingKind {
@@ -602,6 +612,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "last-snapshot-failed",
+        severities: WARNING,
+        meaning: "an app stopped on a node, and the node couldn't take the last snapshot of its volumes: what it wrote since the scheduled snapshot before is on that disk alone",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "no-backends",
         severities: CRITICAL,
         meaning: "a service wants replicas but none of its backends is healthy",
@@ -662,7 +678,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "standby-stale",
         severities: WARNING,
-        meaning: "an app's standby copy is older than the max_loss it states: a failover now would lose more than it accepted",
+        meaning: "an app's standby copy is late: too old for the leader to fail the app over by itself without losing more than its max_loss, or soon to be",
         thresholds: &[],
     },
     FindingKind {
@@ -717,6 +733,17 @@ pub const FINDINGS: &[FindingKind] = &[
         severities: CRITICAL,
         meaning: "a managed-volume app waits for the node holding its volume, which is out of the cluster",
         thresholds: &[],
+    },
+    FindingKind {
+        id: "volume-home-unheard",
+        severities: &[Severity::Warning, Severity::Critical],
+        meaning: "a managed-volume app waits because the node holding its volume is back, but hasn't said yet whether it has the labels the app requires",
+        thresholds: &[Threshold {
+            constant: "UNHEARD_LABELS_SECONDS",
+            value: UNHEARD_LABELS_SECONDS,
+            unit: Unit::Seconds,
+            meaning: "how long the labels may be missing before it's critical",
+        }],
     },
     FindingKind {
         id: "replicas-unknown",
@@ -906,5 +933,23 @@ mod tests {
     fn a_known_id_is_found_and_an_unknown_one_is_not() {
         assert_eq!(finding("crashloop").map(|kind| kind.id), Some("crashloop"));
         assert!(finding("crashloops").is_none(), "that's an OK row's id");
+    }
+
+    /// #3189 review: a replica runs healthy on an empty volume, so the two
+    /// findings about a move's old copy name the data as the test, and
+    /// never the replica's health.
+    #[test]
+    fn a_moves_old_copy_is_kept_until_the_data_is_checked_not_until_health() {
+        for id in ["move-tombstone-kept", "drain-move-released"] {
+            let meaning = finding(id).expect(id).meaning;
+            assert!(!meaning.contains("runs healthy"), "{id}: {meaning}");
+            assert!(meaning.contains("you've checked"), "{id}: {meaning}");
+            assert!(meaning.contains("has its data"), "{id}: {meaning}");
+        }
+        let kept = finding("move-tombstone-kept").expect("listed").meaning;
+        assert!(
+            kept.contains("A failover's or a restore's tombstone says so"),
+            "{kept}"
+        );
     }
 }

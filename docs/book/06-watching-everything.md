@@ -319,6 +319,8 @@ fn rises(points: &mut [(u64, f64)]) -> Vec<(u64, f64)> {
 web throttled 38% of periods in the last 5 m, 25% or more for 15 m; CPU limit 250m
 ```
 
+The store keeps a deleted app's counters for the whole twenty minutes, and the first version reported them: the 0.4.2 exit test deleted an app and `wtf` went on naming it (#3369). So the node now keeps only the apps it still runs an instance of. `drop_departed_apps` filters the evidence against the `(namespace, app)` pairs of the node's current instances, held in a `BTreeSet<(String, String)>`, a sorted set of tuples whose `contains` takes a reference to a whole tuple. It filters by app, not by instance: a restarted instance gets a new ID, and dropping the old one's minutes would reset the fifteen-minute hold at every restart. If the instance list can't be read, nothing is dropped, because a stale row is easier to spot than a missing one.
+
 The finding's details give each instance its own share, worst first, because the fix depends on the spread: every instance throttled means the limit is too low for the work, and one hot instance means uneven load that more replicas would spread. Its next step in `relish agent context` is `relish metrics web --name process_cpu_throttled_percent`, which shows when.
 
 ### Too eager: a finding has to hold
@@ -467,9 +469,11 @@ Four built-in alert rules catch the most common failure modes:
 3. **memory_high** — memory above 85% for 10 minutes (warning)
 4. **disk_high** — disk above 80% for 5 minutes (warning)
 
-0.4.2 added four about standby copies, each a warning once it has held for
-a minute: **standby_stale**, an app's copy older than its `max_loss`;
-**standby_seeding_slow**, a first copy still on its way an hour past it;
+0.4.2 added four about standby copies, each a warning, and most of them once
+they've held for a minute: **standby_stale**, an app's copy late, so that the
+app won't fail over by itself, or soon won't (this one doesn't wait: it has
+to be out before that happens); **standby_seeding_slow**, a first copy still
+on its way an hour past the app's `max_loss`;
 **standby_lost**, no node able to hold one; and **standby_new_volume**, an
 app on a new volume while its standby keeps the old one's last copy, which
 waits five minutes instead of one. Unlike the first four, they read series with an `app` label,
@@ -2144,6 +2148,8 @@ if !one_name || components.next().is_some() {
 `Path::components` splits a path the way the operating system would, into an enum with variants like `Normal`, `ParentDir` and `RootDir`, so `..` and `/tmp/x` can't be mistaken for names. `matches!` is a macro that turns a pattern into a `bool`. In Go you'd compare strings against `".."` and hope you'd thought of every spelling; here the type did the thinking.
 
 **The archive's routes refuse a scoped token, even an Admin one.** `/v1/logs/query/{app}/{namespace}` can filter by tenant. A Parquet file can't: it's every tenant's lines in one blob. So these routes call `require_unscoped`, as `/v1/logs/sql` does. We also audit the listing as `logs.exported`, the same action the `POST` records, so moving the work to a `GET` didn't take it off the trail. The audit layer mostly records writes, so this is the one read it records; the files that follow each listing would only add noise. An Admin who already knows a file's name can fetch it without a listing, so this is a record of the normal path, not a wall.
+
+And the `POST` itself? We wrote that paragraph, and didn't go back to look. `POST /v1/logs/export` checked for Admin and for the `[permission]` block, and never asked about scope, so an Admin token scoped to one namespace could have a node ship every tenant's logs to a destination of its choosing. The two routes beside it had the right check in a helper, `authorize_log_archive`. The export now calls the same helper, and `scoped_admin_is_refused_a_log_export` holds it there. When you write "as its neighbour does", open the neighbour.
 
 Getting the files to the right machine wasn't the end of it. The end-to-end test copied them, ran the manual's second line, and got back `{"errors":0}`. No error at all. DataFusion's `listing_table_ignore_subdirectory` defaults to `true`, and an export files everything one level down in `<node>/`, so the search looked in `./archive`, found no Parquet directly in it and reported, accurately, zero rows. Chapter 11's example got away with this by pointing at `/tmp/backup/node-1/`; the manual never did. Both query paths now set it to `false`, so a search of an archive's root sees every node in it. A test that stopped at "the files arrived" would have shipped a manual that printed the wrong answer, which is worse than the error we started with.
 

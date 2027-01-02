@@ -656,6 +656,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 let _ = response.send(self.adopted_instances_match(&app_name, &namespace, &spec));
             }
             AgentCommand::RecordConvergedRollouts { rollouts } => {
+                self.report_news
+                    .note_converged(&self.converged_rollouts, &rollouts);
                 self.converged_rollouts = rollouts;
             }
             AgentCommand::PushWriterLeases { pushes } => {
@@ -668,6 +670,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     .map(
                         |((app, namespace), spec)| crate::bun::diagnostics::DesiredAppEvidence {
                             drain_waiting: Vec::new(),
+                            force_stopped_on: Vec::new(),
                             moving_copies: Vec::new(),
                             app: app.clone(),
                             namespace: namespace.clone(),
@@ -690,6 +693,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             volume_held_on: Vec::new(),
                             blocked: None,
                             volume_home_away: None,
+                            volume_home_unheard: None,
                             unschedulable: None,
                             rollout_failed: None,
                             rollout_waiting_on: Vec::new(),

@@ -1,0 +1,42 @@
+Planted bug: a write is answered before the council commits it.
+
+Promise: 1, 2
+Bug: The leader hands an app or config change to Raft and answers "ok" at once, without waiting for a majority to store it. A leader cut off with the smaller side still says yes.
+Expect: a change answered with success is missing after a leader is killed or a network split heals, and the smaller side of a split accepts changes.
+Test: lib council::node::tests::a_write_without_quorum_gives_up_at_the_write_timeout
+Reason: expected WriteTimedOut, got Ok
+Test: lib council::node::tests::partition_majority_continues_minority_cannot_write
+Reason: minority should not have post-partition writes
+Soak: none confirmed: qualify-sustained.sh kills leaders, but its history check covers only test leases; #3413's checker is meant for this
+
+diff --git a/src/council/node.rs b/src/council/node.rs
+index 64d019dda..eb66e9a6c 100644
+--- a/src/council/node.rs
++++ b/src/council/node.rs
+@@ -481,6 +481,26 @@ impl CouncilNode {
+         } else {
+             None
+         };
++        fn app_or_config(request: &RaftRequest) -> bool {
++            match request {
++                RaftRequest::PolicyFenced { change, .. }
++                | RaftRequest::LeaseFenced { change, .. }
++                | RaftRequest::RevisionFenced { change, .. } => app_or_config(change),
++                RaftRequest::AppSpec { .. } | RaftRequest::ConfigSet { .. } => true,
++                _ => false,
++            }
++        }
++        let believes_it_leads = {
++            let metrics = self.metrics();
++            let metrics = metrics.borrow();
++            metrics.current_leader == Some(metrics.id)
++        };
++        if believes_it_leads && app_or_config(&request) {
++            return match self.raft.client_write_ff(request).await {
++                Ok(_) => Ok(CouncilResponse::Ok),
++                Err(error) => Err(CouncilError::WriteFailed(error.to_string())),
++            };
++        }
+         let result = self.raft.client_write(request).await;
+         match result {
+             Ok(resp) => Ok(resp.data),

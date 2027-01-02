@@ -181,11 +181,18 @@ async fn the_cut_over_begins_retiring_blue_only_once_green_is_routed() {
 
     let mut asked = 0u32;
     let mut order: Vec<&'static str> = Vec::new();
-    let cut_over = worker.cut_over("web", "default", &green, &blue, std::time::Duration::ZERO);
+    let cut_over = worker.cut_over(
+        "web",
+        "default",
+        &green,
+        &[],
+        &blue,
+        std::time::Duration::ZERO,
+    );
     tokio::pin!(cut_over);
     let outcomes = loop {
         tokio::select! {
-            outcomes = &mut cut_over => break outcomes,
+            outcomes = &mut cut_over => break outcomes.unwrap(),
             Some(op) = ops_rx.recv() => {
                 order.push(op.name());
                 match op {
@@ -239,11 +246,18 @@ async fn the_wait_for_green_to_be_routed_gives_up_at_its_patience() {
     let started = tokio::time::Instant::now();
     let mut retiring_after = None;
 
-    let cut_over = worker.cut_over("web", "default", &green, &blue, std::time::Duration::ZERO);
+    let cut_over = worker.cut_over(
+        "web",
+        "default",
+        &green,
+        &[],
+        &blue,
+        std::time::Duration::ZERO,
+    );
     tokio::pin!(cut_over);
     let outcomes = loop {
         tokio::select! {
-            outcomes = &mut cut_over => break outcomes,
+            outcomes = &mut cut_over => break outcomes.unwrap(),
             Some(op) = ops_rx.recv() => match op {
                 DeployOp::ReplacementsRouted { reply, .. } => {
                     let _ = reply.send(false);
@@ -274,6 +288,46 @@ async fn the_wait_for_green_to_be_routed_gives_up_at_its_patience() {
         waited <= REPLACEMENT_ROUTING_PATIENCE,
         "waited past its patience: {waited:?}"
     );
+}
+
+/// #3451: green exits while blue waits for it to be routed, which can take
+/// the whole patience. The wait ends at once and blue isn't touched.
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_green_to_be_routed_ends_when_green_exits() {
+    let (agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    let (ops_tx, mut ops_rx) = mpsc::channel(64);
+    let worker = worker_with(&agent, grill.clone(), ops_tx);
+    let green = [(green_id(), GREEN_PORT)];
+    let started = tokio::time::Instant::now();
+
+    let blue = [blue_id()];
+    let passed = [green_id()];
+    let cut_over = worker.cut_over(
+        "web",
+        "default",
+        &green,
+        &passed,
+        &blue,
+        std::time::Duration::ZERO,
+    );
+    tokio::pin!(cut_over);
+    let outcome = loop {
+        tokio::select! {
+            outcome = &mut cut_over => break outcome,
+            Some(op) = ops_rx.recv() => match op {
+                DeployOp::ReplacementsRouted { reply, .. } => {
+                    grill.set_exit_code(&green_id(), Some(7));
+                    grill.set_state(&green_id(), ContainerState::Stopped);
+                    let _ = reply.send(false);
+                }
+                other => panic!("unexpected op {}", other.name()),
+            },
+        }
+    };
+
+    let why = outcome.unwrap_err();
+    assert!(why.contains("exited with code 7"), "{why}");
+    assert!(started.elapsed() < REPLACEMENT_ROUTING_PATIENCE / 2);
 }
 
 /// #2714, the second half: the catalogue counts a backend healthy only when

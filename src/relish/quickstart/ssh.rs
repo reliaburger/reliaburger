@@ -181,8 +181,9 @@ pub fn host_key_hint(problem: HostKeyProblem, target: &SshTarget) -> String {
     }
 }
 
+// #2557.
 /// A machine's host keys as this computer has them recorded, for setup's
-/// report (#2557, gap 1).
+/// report.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct HostKey {
     /// Each key `known_hosts` holds for the machine, as `ssh-keygen -l`

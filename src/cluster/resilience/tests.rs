@@ -21,7 +21,8 @@ fn node(name: &str, cpu: u64, labels: &[(&str, &str)]) -> SchedulerNodeState {
         labels: labels
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect(),
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into(),
         ready: true,
         cordoned: false,
         capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
@@ -110,8 +111,25 @@ impl Cluster {
             stale: Vec::new(),
             abandoned: &|| false,
             now_unix_ms: self.now_unix_ms,
+            fencing: &fencing_of(&self.cache),
         })
     }
+}
+
+/// What the leader's reports would say of the fencing of each node in
+/// `cache`: what its capabilities say. A node not in it hasn't reported.
+fn fencing_of(cache: &ClusterStateCache) -> crate::standby::failover::FencingMap {
+    cache
+        .nodes()
+        .map(|node| {
+            (
+                node.node_id.clone(),
+                crate::standby::failover::TargetFencing::from_report(Some(
+                    node.capabilities.writer_lease,
+                )),
+            )
+        })
+        .collect()
 }
 
 fn app<'a>(assessment: &'a Assessment, name: &str) -> &'a AppAssessment {
@@ -348,6 +366,23 @@ fn replicas_in_two_zones_survive_losing_either_zone() {
     assert!(zone_a.describe().starts_with("if zone=a (a1, a2) dies"));
 }
 
+/// #3454: a node that hasn't said which labels it has may well have the one,
+/// so nobody is told to add it.
+#[test]
+fn a_node_whose_labels_are_unheard_is_not_called_unlabelled() {
+    let mut silent = node("silent", 4000, &[]);
+    silent.labels = crate::meat::NodeLabels::Unheard;
+    let mut cluster = Cluster::new(vec![node("a1", 4000, &[("zone", "a")]), silent]);
+    let spec = with_goals(spec(500, 2), false, Some("zone"));
+    cluster.run("web", spec, &["a1", "silent"]);
+    let web = app(&cluster.assess(), "web").clone();
+    let Verdict::Unknown { reason } = &web.goals[0].verdict else {
+        panic!("expected unknown, got {:?}", web.goals[0].verdict);
+    };
+    assert!(reason.contains("silent hasn't said yet"), "{reason}");
+    assert!(!reason.contains("has no `zone` label"), "{reason}");
+}
+
 /// A node without the label gives "unknown", never a zone of its own.
 #[test]
 fn a_node_without_the_label_makes_a_zone_goal_unknown() {
@@ -449,6 +484,7 @@ fn stale_evidence_makes_the_whole_assessment_unknown() {
         stale: vec!["n3 is suspect".into()],
         abandoned: &|| false,
         now_unix_ms: NOW_MS,
+        fencing: &fencing_of(&cluster.cache),
     });
     let unknown = assessment.unknown.unwrap();
     assert!(unknown.contains("n3 is suspect"), "{unknown}");
@@ -874,6 +910,7 @@ async fn an_assessment_nobody_waits_for_stops_early() {
             voters: BTreeSet::new(),
             stale: Vec::new(),
             now_unix_ms: NOW_MS,
+            fencing: fencing_of(&cluster.cache),
         },
     )
     .await;
@@ -899,6 +936,7 @@ async fn an_assessment_nobody_waits_for_stops_early() {
         stale: Vec::new(),
         abandoned: &|| true,
         now_unix_ms: NOW_MS,
+        fencing: &fencing_of(&cluster.cache),
     });
     assert!(stopped.apps.is_empty());
     assert_eq!(
@@ -1137,12 +1175,26 @@ fn a_standby_still_seeding_leaves_the_app_waiting_for_its_home() {
     );
 }
 
-/// #3305: a copy older than the window (past the leader's minute of slack)
-/// is the operator's call, not the leader's.
+/// #3305, #3385: a copy too old to keep the whole loss inside the window,
+/// the lease the dead node may have written under included, is the
+/// operator's call, not the leader's. In a 5m window that's past 4m.
 #[test]
 fn a_copy_older_than_its_window_leaves_the_app_waiting() {
     let mut cluster = standby_nodes();
     cluster.settled_db(STANDBY_DB, "n1", "n2");
+    cluster.now_unix_ms = 1_000_000 + 4 * 60 * 1000;
+    let assessed = cluster.assess();
+    let outcome = on_node(app(&assessed, "db"), "n1");
+    assert!(
+        outcome.describe().contains("its standby, starts it"),
+        "{}",
+        outcome.describe()
+    );
+    cluster.now_unix_ms += 1;
+    assert_eq!(
+        waiting_reasons(on_node(app(&cluster.assess(), "db"), "n1")).len(),
+        1
+    );
     cluster.now_unix_ms = 1_000_000 + 7 * 60 * 1000;
     let outcome = on_node(app(&cluster.assess(), "db"), "n1").clone();
     let reasons = waiting_reasons(&outcome);
@@ -1236,6 +1288,36 @@ fn a_held_back_standby_leaves_the_app_waiting() {
     assert!(reasons[0].contains("no longer runs on"), "{reasons:?}");
 }
 
+/// #3453: a copy kept from before the app was started afresh isn't of the
+/// volume it runs on now, back on its old home included: losing its node
+/// loses the only copy, and nothing offers to start it from the old one.
+#[test]
+fn a_copy_from_before_a_fresh_start_covers_nothing() {
+    for home in ["n1", "n3"] {
+        let mut cluster = standby_nodes();
+        let db = cluster.settled_db(STANDBY_DB, "n1", "n2");
+        let n3 = NodeId::new("n3");
+        cluster
+            .desired
+            .standbys
+            .note_placement(&db, &n3, 0, &cluster.desired.moves);
+        cluster.desired.scheduling.get_mut(&db).unwrap()[0].node_id = NodeId::new(home);
+        let outcome = on_node(app(&cluster.assess(), "db"), home).clone();
+        assert_eq!(outcome.data, DataOutcome::OnlyCopy { node: home.into() });
+        let Replacement::WaitsForVolume {
+            no_failover,
+            by_hand,
+            ..
+        } = &outcome.replacement
+        else {
+            panic!("on {home}: {outcome:?}");
+        };
+        assert_eq!(by_hand, &None);
+        assert_eq!(no_failover.len(), 1, "{no_failover:?}");
+        assert!(no_failover[0].contains("has no standby"), "{no_failover:?}");
+    }
+}
+
 /// #3305: a home cordoned by hand, draining, or held by an OS rollout or an
 /// upgrade is down on purpose, and the leader waits for it; a game day's
 /// drain fault isn't, and the standby takes over.
@@ -1279,9 +1361,76 @@ fn a_standby_that_cant_fence_leaves_the_app_waiting() {
     cluster.settled_db(STANDBY_DB, "n1", "n2");
     let reasons = waiting_reasons(on_node(app(&cluster.assess(), "db"), "n1"));
     assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(reasons[0].contains("n2 can't stop the app"), "{reasons:?}");
+}
+
+/// Review of #3363: a standby that can't fence, or hasn't reported, is
+/// refused by `relish volumes failover` too, so the assessment doesn't
+/// offer the command.
+#[test]
+fn a_standby_that_cant_fence_or_hasnt_reported_isnt_offered_by_hand() {
+    for unheard in [false, true] {
+        let mut cluster = standby_nodes();
+        if unheard {
+            cluster.cache.remove_node(&NodeId::new("n2"));
+        } else {
+            let mut rootless = fencing("n2");
+            rootless.capabilities.writer_lease = false;
+            cluster.cache.set_node(rootless);
+        }
+        cluster.settled_db(STANDBY_DB, "n1", "n2");
+        let outcome = on_node(app(&cluster.assess(), "db"), "n1").clone();
+        let reasons = waiting_reasons(&outcome);
+        assert!(
+            reasons.iter().any(|reason| reason.contains("n2")),
+            "{reasons:?}"
+        );
+        assert!(
+            matches!(
+                outcome.replacement,
+                Replacement::WaitsForVolume { by_hand: None, .. }
+            ),
+            "{outcome:?}"
+        );
+    }
+}
+
+/// Review of #3363: the assessment reads fencing as the leader's failover
+/// loop does, so a standby whose capability report is overdue is named as
+/// one, and isn't offered by hand.
+#[test]
+fn a_standby_whose_capability_report_is_overdue_is_named_by_the_assessment() {
+    let mut cluster = standby_nodes();
+    cluster.settled_db(STANDBY_DB, "n1", "n2");
+    let mut fencing = fencing_of(&cluster.cache);
+    fencing.insert(
+        NodeId::new("n2"),
+        crate::standby::failover::TargetFencing::Overdue { overdue_secs: 40 },
+    );
+    let assessment = assess(&ClusterView {
+        cache: &cluster.cache,
+        desired: &cluster.desired,
+        members: &cluster.members,
+        dns_required: false,
+        voters: &cluster.voters,
+        stale: Vec::new(),
+        abandoned: &|| false,
+        now_unix_ms: cluster.now_unix_ms,
+        fencing: &fencing,
+    });
+    let outcome = on_node(app(&assessment, "db"), "n1").clone();
+    let reasons = waiting_reasons(&outcome);
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
     assert!(
-        reasons[0].contains("n2 hasn't said it can stop the app"),
+        reasons[0].contains("n2 hasn't sent the leader its capability report (40s"),
         "{reasons:?}"
+    );
+    assert!(
+        matches!(
+            outcome.replacement,
+            Replacement::WaitsForVolume { by_hand: None, .. }
+        ),
+        "{outcome:?}"
     );
 }
 
@@ -1422,10 +1571,7 @@ fn every_reason_the_standby_doesnt_take_over_is_named() {
     assert_eq!(reasons.len(), 3, "{reasons:?}");
     assert!(reasons[0].contains("failover = \"manual\""), "{reasons:?}");
     assert!(reasons[1].contains("past its max_loss"), "{reasons:?}");
-    assert!(
-        reasons[2].contains("hasn't said it can stop the app"),
-        "{reasons:?}"
-    );
+    assert!(reasons[2].contains("can't stop the app"), "{reasons:?}");
 }
 
 /// #3305: a volume app with no standby still waits for its home, and says
@@ -1716,6 +1862,7 @@ fn leader_fails_over(
     let fences = cache
         .get_node(&change.to)
         .map(|node| node.capabilities.writer_lease);
+    let fences = crate::standby::failover::TargetFencing::from_report(fences);
     if withheld(desired, &change, NOW_MS, fences).is_some() {
         return None;
     }
@@ -1791,6 +1938,7 @@ proptest! {
             stale: Vec::new(),
             abandoned: &|| false,
             now_unix_ms: NOW_MS,
+            fencing: &fencing_of(&cache),
         });
         prop_assert_eq!(assessment.unknown, None);
         prop_assert_eq!(

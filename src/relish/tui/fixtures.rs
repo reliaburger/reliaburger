@@ -78,6 +78,7 @@ impl TestScenario {
             };
             data.desired_apps.push(DesiredAppEvidence {
                 drain_waiting: Vec::new(),
+                force_stopped_on: Vec::new(),
                 moving_copies: Vec::new(),
                 app: name.clone(),
                 namespace: "default".to_string(),
@@ -88,6 +89,7 @@ impl TestScenario {
                 volume_held_on: Vec::new(),
                 blocked: None,
                 volume_home_away: None,
+                volume_home_unheard: None,
                 unschedulable: None,
                 volume_homes: Vec::new(),
                 managed_volumes: Vec::new(),
@@ -129,6 +131,7 @@ impl TestScenario {
             let members: Vec<NodeStatus> = (0..3)
                 .map(|index| NodeStatus {
                     unreachable_since_unix_ms: None,
+                    labels_unheard: false,
                     node_id: format!("node-{}", index + 1),
                     address: format!("10.0.0.{}:9118", index + 1),
                     api_address: None,

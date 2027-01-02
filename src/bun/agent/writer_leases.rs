@@ -73,7 +73,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                  renewed it, so its owner stops it now; it starts again once a leader grants \
                  the lease"
             );
-            crate::diag!("writer lease: {message} (#3352)");
+            // #3352: the cut-off home stops its workload before the lease runs out.
+            crate::diag!("writer lease: {message}");
             self.record_event(
                 crate::bun::events::EventKind::Stop,
                 crate::bun::events::EventSeverity::Warning,
@@ -102,8 +103,9 @@ fn push_outcome(
     match (push, result) {
         (_, Err(GrillError::NoLeaseHolder { .. })) => None,
         (_, Err(error)) => Some(format!("writer lease: {error}")),
+        // #2114: a revoked lease stops the workload on its owner.
         (LeasePush::Revoke { .. }, Ok(())) => Some(format!(
-            "writer lease: the leader no longer grants {instance}; its owner stops it now (#2114)"
+            "writer lease: the leader no longer grants {instance}; its owner stops it now"
         )),
         (LeasePush::Extend { .. } | LeasePush::Lapsed { .. }, Ok(())) => None,
     }

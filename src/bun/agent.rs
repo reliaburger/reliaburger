@@ -108,6 +108,7 @@ mod orphans;
 mod port_forward;
 mod producer_release;
 mod records;
+mod report_news;
 mod resource_faults;
 mod restarts;
 mod retirement;
@@ -135,7 +136,7 @@ use deploy_worker::DeployWorker;
 use discovery_ownership::{DiscoveryOwnership, JournalReference};
 pub use exec_deadline::{MAX_EXEC_TIMEOUT, client_exec_wait, exec_timeout};
 use faults::{InstalledNetworkFaults, NodeFaultFence};
-use health_checks::wait_instance_healthy;
+use health_checks::{HealthGate, wait_instance_healthy};
 pub use identity::workload_spiffe_uri;
 use restarts::RestartRotation;
 use runtime_inventory::{LOOP_RUNTIME_INVENTORY_TIMEOUT, RUNTIME_INVENTORY_TIMEOUT};
@@ -632,6 +633,9 @@ pub struct ClusterHandle {
     pub council: Option<Arc<CouncilNode>>,
     /// Channel for receiving snapshot requests from the reporting worker.
     pub snapshot_rx: mpsc::Receiver<CollectSnapshotRequest>,
+    /// Wakes the reporting worker when the agent has news the leader acts
+    /// on, so it doesn't wait for the worker's next tick (#3374).
+    pub report_wake: Arc<tokio::sync::Notify>,
     /// Master secret for unwrapping CA private keys during join/CSR operations.
     pub wrapping_ikm: Option<[u8; 32]>,
     /// Gossip + Raft transport blocklists (chaos partitions populate
@@ -1029,6 +1033,19 @@ pub struct BunAgent<G: Grill> {
     /// and the retirement's next ask mustn't release it again (#1620).
     released_network_references:
         std::collections::HashMap<InstanceId, crate::grill::runc_intent::NetworkReference>,
+    /// Since when each starting instance has waited for a network slot
+    /// whose earlier owner is released but not yet forgotten by the
+    /// discovery journal, and for which reference: another generation, or
+    /// another slot, begins a wait of its own (#3528).
+    slot_release_waits: std::collections::HashMap<
+        InstanceId,
+        (
+            crate::grill::runc_intent::NetworkReference,
+            tokio::time::Instant,
+        ),
+    >,
+    /// How long such a start waits before it is refused.
+    slot_release_patience: std::time::Duration,
     /// The generation each local instance's launch ran, for the discovery
     /// journal, as whoever started it read it from the runtime (#419).
     /// Launches that hold their address have none.
@@ -1071,6 +1088,8 @@ pub struct BunAgent<G: Grill> {
     /// deploying, as it last told the agent. State reports carry them so the
     /// leader can release a rollout node by node (#692).
     converged_rollouts: Vec<crate::reporting::types::RolloutReport>,
+    /// What the reporting worker was already woken for (#3374).
+    report_news: report_news::ReportNews,
     /// Monotonic counter tagging each rolling-redeploy's new instance IDs.
     /// A wall-clock generation collided when two redeploys landed in the
     /// same second; reservations advance beyond both this counter and all restored owners.
@@ -1367,6 +1386,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             startup_cleanup_pending: false,
             network_references: std::collections::HashMap::new(),
             released_network_references: std::collections::HashMap::new(),
+            slot_release_waits: std::collections::HashMap::new(),
+            slot_release_patience: discovery_ownership::SLOT_RELEASE_PATIENCE,
             launch_executions: std::collections::HashMap::new(),
             reported_executions: std::collections::HashMap::new(),
             netns_paths: std::collections::HashMap::new(),
@@ -1375,6 +1396,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             capacity_refusals: std::collections::HashMap::new(),
             outdated_instances: std::collections::HashMap::new(),
             converged_rollouts: Vec::new(),
+            report_news: Default::default(),
             next_deploy_gen: 1,
             log_tx: None,
             capture_offsets: Arc::default(),
@@ -1553,6 +1575,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             startup_cleanup_pending: false,
             network_references: std::collections::HashMap::new(),
             released_network_references: std::collections::HashMap::new(),
+            slot_release_waits: std::collections::HashMap::new(),
+            slot_release_patience: discovery_ownership::SLOT_RELEASE_PATIENCE,
             launch_executions: std::collections::HashMap::new(),
             reported_executions: std::collections::HashMap::new(),
             netns_paths: std::collections::HashMap::new(),
@@ -1561,6 +1585,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             capacity_refusals: std::collections::HashMap::new(),
             outdated_instances: std::collections::HashMap::new(),
             converged_rollouts: Vec::new(),
+            report_news: Default::default(),
             next_deploy_gen: 1,
             log_tx: None,
             capture_offsets: Arc::default(),
@@ -2066,7 +2091,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 // running.
                 //
                 // Only branches that can't flood sit above commands. The
-                // report worker asks for a snapshot once per interval. Stop
+                // report worker asks for a snapshot once per interval, and
+                // at most twice a second for early reports (#3374). Stop
                 // completions come from stops already started, one each, and
                 // identity signings from provisions already started, at most
                 // one per instance. Restart steps are one per restart in
@@ -2194,6 +2220,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             self.record_orphan_stops().await;
             // Status readers answer from this, not by queueing for a turn.
             self.publish_status();
+            self.wake_for_report_news();
             self.turn_deadline = None;
             self.loop_meter.finish(turn);
         }
