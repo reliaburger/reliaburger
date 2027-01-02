@@ -2255,12 +2255,19 @@ council has no leader. `relish council status` shows `NO LEADER`, and node
 Bring back the old leader or the swapped-out voter if you can: once node 2
 reaches one of them, it learns of node 4 and the council elects a leader.
 
-Otherwise recover the council, as above, and do it in this order:
+Otherwise recover the council, as above, and do it in this order. We haven't
+tried these steps on a cluster in this situation, so don't skip the copy in
+step 3.
 
-1. Stop Bun on node 2 and on node 4.
-2. Run `relish council recover` on node 4, the voter that was swapped in. Node
-   2 is behind, so it's the wrong one to recover from. Start Bun on node 4.
-3. Once `relish council status` shows a leader, wipe node 2's old council state
+1. Make sure that nodes 1 and 3 are off, and that they stay off until step 4.
+   If the old leader comes back halfway through, you can end up with two
+   councils.
+2. Stop Bun on node 2 and on node 4.
+3. On node 4, the voter that was swapped in, copy `/var/lib/reliaburger/data`
+   to a safe place. The copy holds the cluster's secrets. Then run `relish
+   council recover` there and start Bun. Node 2 is behind, so it's the wrong
+   one to recover from.
+4. Once `relish council status` shows a leader, wipe node 2's old council state
    with `relish council re-enrol --data-dir /var/lib/reliaburger/data --force`
    and start Bun on it. It joins as a fresh member. Do the same on nodes 1 and
    3 before you start Bun there again: they're old voters too. On each of them,
@@ -2271,7 +2278,7 @@ committed, so a change made just before the leader stopped may be missing, and
 a few more if Bun crashed on node 4. It also stops every app with a standby
 for more than 80 seconds.
 
-**Don't wipe node 2 before step 3.** Until then it's still a voter, and wiping
+**Don't wipe node 2 before step 4.** Until then it's still a voter, and wiping
 a voter can lose changes that the council had accepted.
 
 ### A node that lost its seat while it was down
