@@ -901,6 +901,24 @@ mod tests {
         assert_eq!(doubt_of(&short), Some(&Doubt::FaultEndedEarly));
     }
 
+    /// Ordering it on the second node now would break something for nothing:
+    /// the two never have it at once.
+    #[test]
+    fn a_fault_that_is_over_on_one_node_isnt_started_on_another() {
+        let check = check(Phase::FaultStarting);
+        let now = check.windows.calm.unwrap().until_unix_ms + 50_000;
+        let over = NodeFault::Over {
+            started_ago_ms: FAULT + 40_000,
+            ended_ago_ms: 1_000,
+        };
+        let step = next_step(
+            &check,
+            ALLOWED,
+            &on_nodes(now, &[over, NodeFault::NotThere]),
+        );
+        assert_eq!(doubt_of(&step), Some(&Doubt::FaultEndedEarly));
+    }
+
     #[test]
     fn a_node_that_lost_the_fault_ends_the_check_and_the_others_are_cleared_first() {
         let check = check(Phase::FaultStarting);
