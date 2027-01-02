@@ -256,6 +256,16 @@ status` shows how many are used (`Retired: 3 of 65536 node identities`), and
 you replace workers often, give a returning machine its old name back rather
 than retiring it and enrolling a new one.
 
+**Never do that with a machine that has a council seat and lost its disk.**
+Under its old name it would still have a vote, but no memory of what the
+council had accepted, and an accepted change could be lost. Leave it switched
+off until another node has taken its seat. To check, ask the leader as in step
+1 of [A node that lost its seat](12_operations.md#a-node-that-lost-its-seat-while-it-was-down):
+the machine's name must be in neither `council` nor `learners`. The council
+only gives the seat to a live node that has caught up. So on a three-node
+cluster, where every node has a seat already, add a machine under a new name
+first. We haven't tried this replacement on real machines yet.
+
 ## Contributors: clusters from a checkout
 
 `relish dev create` builds `bun` and `relish` from your source tree inside a
