@@ -268,6 +268,16 @@ mod tests {
     /// with a CA hierarchy and a join token for `node-9`. Returns the
     /// voters, the network between them and the token's plaintext.
     async fn council_with_a_join_token() -> (Vec<Arc<CouncilNode>>, InMemoryRaftRouter, String) {
+        council_with_a_join_token_for("node-9", |id| id).await
+    }
+
+    /// As [`council_with_a_join_token`], with the token bound to `joiner`
+    /// and each voter `node-N`'s Raft id given by `raft_id` (the identity,
+    /// or the id Bun derives from the name).
+    async fn council_with_a_join_token_for(
+        joiner: &str,
+        raft_id: impl Fn(u64) -> u64,
+    ) -> (Vec<Arc<CouncilNode>>, InMemoryRaftRouter, String) {
         use crate::council::log_store::MemLogStore;
         use crate::council::network::InMemoryRaftNetworkFactory;
         use crate::council::state_machine::CouncilStateMachine;
@@ -276,12 +286,13 @@ mod tests {
         let network = InMemoryRaftRouter::new();
         let mut nodes = Vec::new();
         let mut members = std::collections::BTreeMap::new();
-        for id in 1..=3u64 {
+        for number in 1..=3u64 {
+            let id = raft_id(number);
             members.insert(
                 id,
                 CouncilNodeInfo {
-                    addr: std::net::SocketAddr::from(([127, 0, 0, 1], 7100 + id as u16)),
-                    name: format!("node-{id}"),
+                    addr: std::net::SocketAddr::from(([127, 0, 0, 1], 7100 + number as u16)),
+                    name: format!("node-{number}"),
                 },
             );
             let node = Arc::new(
@@ -291,7 +302,7 @@ mod tests {
                     InMemoryRaftNetworkFactory::new(id, network.clone()),
                     MemLogStore::new(),
                     CouncilStateMachine::new(),
-                    (id == 1).then_some(IKM),
+                    (number == 1).then_some(IKM),
                 )
                 .await
                 .unwrap(),
@@ -310,7 +321,7 @@ mod tests {
 
         let hierarchy = crate::sesame::ca::generate_ca_hierarchy("join", &IKM).unwrap();
         let (token, join_token) =
-            crate::sesame::join::create_join_token(Duration::from_secs(600), "node-9").unwrap();
+            crate::sesame::join::create_join_token(Duration::from_secs(600), joiner).unwrap();
         let security = SecurityState {
             certificate_authorities: vec![
                 CertificateAuthority {
@@ -416,6 +427,88 @@ mod tests {
             .await
             .expect("the retry should join");
         let again = join(&nodes[0], &token).await.unwrap_err();
+        assert!(again.to_string().contains("consumed"), "{again}");
+        for node in nodes {
+            node.shutdown().await.unwrap();
+        }
+    }
+
+    /// What the join does TODAY for a machine with an empty disk that asks
+    /// to join under the name of a node that holds a council seat: it is
+    /// accepted. The leader consumes the token through the council, signs
+    /// a certificate for that name, and answers with a council roster that
+    /// lists the joiner's own name as a voter. Nothing on the way looks at
+    /// the membership.
+    ///
+    /// That is how a reinstalled voter gets back in as the voter it was,
+    /// with an empty log. The fix for that changes what this test pins:
+    /// rename it and turn its assertions round then.
+    ///
+    /// Real here: the council (three voters, the state machine's
+    /// `ConsumeJoinTokenForIssue`), `issue_join_bundle` as the agent runs
+    /// it for `POST /v1/cluster/join`, the CSR and the signing. Not here:
+    /// the HTTP handler in front of it, and a Raft transport (in memory).
+    #[tokio::test]
+    async fn today_a_join_under_a_sitting_voters_name_is_accepted_and_gets_a_certificate() {
+        use base64::Engine as _;
+        let raft_id =
+            |number: u64| crate::cluster::identity::raft_id_from_name(&format!("node-{number}"));
+        let (nodes, _network, token) = council_with_a_join_token_for("node-2", raft_id).await;
+        let voter = raft_id(2);
+        let voters = |node: &CouncilNode| -> std::collections::BTreeSet<u64> {
+            node.metrics()
+                .borrow()
+                .membership_config
+                .membership()
+                .voter_ids()
+                .collect()
+        };
+        assert!(
+            voters(&nodes[0]).contains(&voter),
+            "node-2 holds a seat before the join"
+        );
+
+        // The machine has nothing but the token and the name: a new key and
+        // a CSR for `node-2`.
+        let (csr_der, _key) = crate::sesame::ca::create_node_csr("node-2").unwrap();
+        let bundle = issue_join_bundle(
+            authority(&nodes[0]),
+            token.clone(),
+            "node-2".into(),
+            csr_der.clone(),
+            None,
+        )
+        .await
+        .expect("today the join under a sitting voter's name is accepted");
+
+        assert_eq!(bundle.node_id, "node-2");
+        let decode = |text: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .unwrap()
+        };
+        crate::sesame::cert::validate_chain(
+            &decode(&bundle.certificate_b64),
+            &decode(&bundle.node_ca_b64),
+            &decode(&bundle.root_ca_b64),
+        )
+        .expect("the certificate chains to the cluster's CAs");
+        // The roster the joiner is told to expect names the joiner itself
+        // as a voter, under the Raft id its name hashes to.
+        assert_eq!(
+            bundle.council.get(&voter).map(|info| info.name.as_str()),
+            Some("node-2"),
+            "{:?}",
+            bundle.council
+        );
+        // The council's membership is as it was: node-2 still has its seat.
+        assert!(voters(&nodes[0]).contains(&voter));
+        assert_eq!(voters(&nodes[0]).len(), 3);
+
+        // The token was spent on it.
+        let again = issue_join_bundle(authority(&nodes[0]), token, "node-2".into(), csr_der, None)
+            .await
+            .unwrap_err();
         assert!(again.to_string().contains("consumed"), "{again}");
         for node in nodes {
             node.shutdown().await.unwrap();
