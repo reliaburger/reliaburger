@@ -193,7 +193,9 @@ What isolation covers:
 
 What it doesn't cover: processes outside Reliaburger's cgroups, such as host
 daemons, SSH sessions or Bun itself. They can reach any workload, as root on
-the node always could.
+the node always could. It also doesn't stop somebody who picks a job's or a
+namespace's name on purpose so that the firewall takes it for another: see the
+known issues of this release.
 
 Egress is open unless an app lists what it may reach. Every entry needs a port:
 
