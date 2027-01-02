@@ -21,7 +21,7 @@ Any other time is an estimate, and the first trial run replaces it.
   open issues. Everything else waits for a free Studio, a build with the 0.4.3
   fixes, or somebody to write it.
 - **"Every test, every night" doesn't fit.** One round of everything is up to
-  39 hours of Studio time without the power cuts, and the plan also wants a
+  40 hours of Studio time without the power cuts, and the plan also wants a
   week of those in the same two weeks. A rotation fits (see
   [the Studio's time](#the-studios-time)).
 
@@ -35,7 +35,7 @@ runs are extra, and they decide the real date: count three to five for each.
 |---|---|---|---|---|---|---|
 | #3415 | 1, 2, 7 | The soak, as a feature that's off by default | 1–2 h | 1 h | 1 h, then 8 h nights | Nothing |
 | #3417 | 5, 11 | #3415's client, the soak's request probe | 1 h, and the JSON field's own PR | 1 h | About 2 h alone, then inside #3415's nights | The JSON field's name, before #3410 pins the shape |
-| #3416 | 4 | `qualify-failover-recovery.sh`, in rounds | under 1 h | 10 min for one scenario | 6 h on the Mac and 6 h on Linux | #3385 in the build |
+| #3416 | 4 | `qualify-failover-recovery.sh`, in rounds | under 1 h | A plain round, 75 min | 11 to 12 h on the Mac, in three runs, and 75 min on Linux | #3385 in the build |
 | #3421 | 10 | `qualify-clean-restore.sh`, in a loop | under 1 h | 17 min | 3 h for ten | Nothing. The stale-archive case needs #3367 |
 | #3419 | 8 | `job_soak.py`'s ledger, the failover harness's cluster | 1 h | 15 min | 2–4 h | Nothing |
 | #3418 | 6, 12 | The soak's upgrade walk, #3411's second build | under 1 h, after #3411 | 20 min | Up to 9 h | **#3411**, so #3404 to #3408 |
@@ -44,10 +44,13 @@ runs are extra, and they decide the real date: count three to five for each.
 
 What the times rest on:
 
-- **Failover:** twelve scenarios took 43 minutes in all, 205 seconds of that to
-  build the cluster ([Linux record](../qualification/2026-12-31-v0.4.2-failover-recovery-linux.md)).
-  That's about 3.3 minutes each, so nine rounds, 108 failovers, take about 6
-  hours.
+- **Failover (corrected on 2 January):** in 0.4.3 the profile has 14 scenarios
+  in 16 runs and takes about 75 minutes, by its own help. Twelve of the 14 fail
+  over. So 108 failovers are nine rounds, in three runs of three on different
+  nights, each with its own seed and cluster. In rounds, `leader-lost-waiting`
+  runs once instead of three times, and each scenario waits up to a minute
+  first. I expect 3.5 to 4 hours for three rounds, and nobody has measured it.
+  This page first said 6 hours for all nine, from 0.4.2's twelve scenarios.
 - **Restore:** 17 minutes from nothing to checked data, over 4 of them spent
   waiting for the next archive
   ([record](../qualification/2026-12-31-v0.4.2-clean-restore.md)).
@@ -275,8 +278,8 @@ and without, and compare the recovery times.
 ## The Studio's time
 
 One round of everything, without the power cuts, in hours: A 8 and 1, #3417
-alone 2, B 12 on both platforms, C 4, D 9 at most, E 3. That's 39 if C and D
-take their longest, and 33 without the Linux half of B.
+alone 2, B 13 (12 on the Mac and one plain round on Linux), C 4, D 9 at most,
+E 3. That's 40 if C and D take their longest.
 
 Between the candidate and 1.0.0 there are fourteen days, 336 hours. A week of
 power cuts takes 168 of them if it has the Studio to itself. That leaves 168
@@ -286,7 +289,7 @@ hours: four full rounds, or this rotation:
 |---|---|
 | Every second night | A |
 | Every night | E, one restore |
-| Twice | B on both platforms, C, D |
+| Twice | B in three nights, C, D |
 | The rest | F |
 
 It fits **only if the two weeks aren't restarted.** A bug that breaks a promise
