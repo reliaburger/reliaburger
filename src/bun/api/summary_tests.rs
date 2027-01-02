@@ -137,6 +137,7 @@ fn member(name: &str, address: &str) -> NodeMembershipInfo {
         address: address.parse().unwrap(),
         api_advertised: true,
         jobs: None,
+        ingress: None,
     }
 }
 

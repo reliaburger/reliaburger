@@ -690,6 +690,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             labels,
             self_disk_pressured_rx: None,
             job_capabilities_rx: None,
+            ingress: true,
             readiness: Some(readiness.clone()),
             recovery_probe_window: None,
             council_size_cap,
@@ -1243,6 +1244,7 @@ fn spawn_gossip_membership_table(
                         address: SocketAddr::new(m.address.ip(), m.address.port() + 3),
                         api_advertised: true,
                         jobs: None,
+                        ingress: None,
                     },
                     gossip_address: m.address,
                     state: m.state,
@@ -1283,6 +1285,7 @@ fn spawn_directory_membership_table(
                     address: endpoints.api_address,
                     api_advertised: true,
                     jobs: None,
+                    ingress: None,
                 })
                 .collect();
             *table.write().await = snapshot;

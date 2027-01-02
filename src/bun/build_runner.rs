@@ -3021,12 +3021,14 @@ mod tests {
                 address: std::net::SocketAddr::from(([10, 0, 0, 1], 9117)),
                 api_advertised: true,
                 jobs: None,
+                ingress: None,
             },
             super::super::api::NodeMembershipInfo {
                 node_id: builder.clone(),
                 address: std::net::SocketAddr::from(([10, 0, 0, 2], 9117)),
                 api_advertised: true,
                 jobs: None,
+                ingress: None,
             },
         ];
 

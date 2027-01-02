@@ -48,6 +48,7 @@ fn members(nodes: &[(&str, SocketAddr)]) -> Arc<RwLock<Vec<NodeMembershipInfo>>>
                 address: *address,
                 api_advertised: true,
                 jobs: None,
+                ingress: None,
             })
             .collect(),
     ))
@@ -966,6 +967,7 @@ impl Gossip {
                     address: *address,
                     api_advertised: true,
                     jobs: None,
+                    ingress: None,
                 },
                 gossip_address: *address,
                 state: *state,

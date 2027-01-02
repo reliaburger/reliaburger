@@ -668,6 +668,7 @@ impl FenceNode {
                 labels: Default::default(),
                 self_disk_pressured_rx: None,
                 job_capabilities_rx: None,
+                ingress: true,
                 readiness: None,
                 recovery_probe_window: None,
                 council_size_cap: None,

@@ -399,6 +399,7 @@ fn capacity_options(council: Arc<CouncilNode>) -> HarnessOptions {
             address: "127.0.0.1:9001".parse().unwrap(),
             api_advertised: true,
             jobs: None,
+            ingress: None,
         }]),
         capacity_nodes: vec!["node-1".into()],
         ..Default::default()
@@ -1208,6 +1209,7 @@ async fn follower_forwarding_cannot_bypass_a_failed_cluster_prerequisite() {
             address: format!("127.0.0.1:{}", leader.port).parse().unwrap(),
             api_advertised: true,
             jobs: None,
+            ingress: None,
         }]),
         ..Default::default()
     })

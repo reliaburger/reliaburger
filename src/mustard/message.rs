@@ -440,6 +440,11 @@ pub struct DirectoryExtension {
     /// HMAC-SHA256 over the carrying message's canonical bytes plus this
     /// extension with `hmac` zeroed. Zeroed when gossip runs unkeyed.
     pub hmac: [u8; 32],
+    /// Whether `[ingress]` is enabled in the stamping node's config now. It
+    /// says nothing about whether the node has served a request. Per-app
+    /// request counts stay on the node that served them, so a query for them
+    /// asks only the nodes that say yes here, or haven't been heard.
+    pub ingress: bool,
 }
 
 /// Trim a label set to what a gossip datagram can safely carry: at most
@@ -499,6 +504,7 @@ fn largest_extension(node_id: &NodeId, labels: &BTreeMap<String, String>) -> Dir
             binaries: true,
         }),
         hmac: [0xff; 32],
+        ingress: true,
     }
 }
 
@@ -1132,6 +1138,7 @@ mod tests {
             recovery_epoch: None,
             recovery_id: None,
             jobs: None,
+            ingress: true,
             hmac: [0u8; 32],
         }
     }

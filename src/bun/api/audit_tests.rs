@@ -1512,6 +1512,7 @@ async fn follower_router(
         address: leader_api,
         api_advertised: true,
         jobs: None,
+        ingress: None,
     }]));
     let (directory_tx, directory_rx) =
         tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory {

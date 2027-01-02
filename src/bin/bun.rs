@@ -377,6 +377,7 @@ fn cluster_params_from_config(
         // Wired in by the caller (run) once the disk-pressure channel exists.
         self_disk_pressured_rx: None,
         job_capabilities_rx: None,
+        ingress: config.ingress.enabled,
         readiness: None,
         recovery_probe_window: config
             .cluster

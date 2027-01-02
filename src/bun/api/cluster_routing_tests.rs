@@ -57,6 +57,7 @@ impl FakeCluster {
             address,
             api_advertised: true,
             jobs: None,
+            ingress: None,
         });
     }
 
@@ -471,6 +472,7 @@ async fn start_cluster_with_metrics(
             address: listener.local_addr().unwrap(),
             api_advertised: true,
             jobs: None,
+            ingress: None,
         });
         listeners.push(listener);
     }
@@ -1453,6 +1455,7 @@ fn known_member(name: &str, port: u16) -> NodeMembershipInfo {
         address: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         api_advertised: true,
         jobs: None,
+        ingress: None,
     }
 }
 
@@ -1510,6 +1513,23 @@ async fn known_members_keep_a_dead_member_after_gossip_reaps_it() {
     assert_eq!(down.len(), 1);
     assert_eq!(down[0].info.node_id.0, "node-2");
     assert_eq!(down[0].state, Dead);
+}
+
+/// A query for request counts skips a dead node that served no ingress, and
+/// says that it misses the others.
+#[tokio::test]
+async fn known_members_remember_whether_a_dead_member_served_ingress() {
+    use crate::mustard::state::NodeState::Alive;
+    let known = KnownMembers::default();
+    let none = Default::default();
+    let now = std::time::Instant::now();
+    let mut members = ["on", "off", "unheard"].map(|name| known_member(name, 1001));
+    members[0].ingress = Some(true);
+    members[1].ingress = Some(false);
+    known.refresh(roster_of(&members, Alive), &none, now).await;
+    known.refresh(Vec::new(), &none, now).await;
+    assert_eq!(known.down().await.len(), 3);
+    assert_eq!(known.without_ingress().await, ["off".to_string()].into());
 }
 
 // A member gossip passed on before it spoke for itself counts from when this

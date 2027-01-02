@@ -352,6 +352,10 @@ pub struct MustardNode<T: MustardTransport> {
     /// and the local directory lists it under this node. `None` until wired.
     job_capabilities_rx:
         Option<watch::Receiver<Option<crate::meat::job_capability::JobCapabilities>>>,
+    /// Whether this node's `[ingress]` is enabled, for every outgoing
+    /// extension. `true` until wired: a node that might serve ingress is
+    /// asked for its counts, and one that says it doesn't never is.
+    ingress: bool,
     /// This node's recovery fence (#424), whose claimed epoch every outgoing
     /// extension advertises. `None` until wired: then no epoch is claimed.
     recovery_fence_rx: Option<watch::Receiver<crate::council::fence::FenceSnapshot>>,
@@ -488,6 +492,7 @@ impl<T: MustardTransport> MustardNode<T> {
             leader_hint_rx: None,
             disk_pressured_rx: None,
             job_capabilities_rx: None,
+            ingress: true,
             recovery_fence_rx: None,
             council_roles_rx: None,
             directory: NodeDirectory::default(),
@@ -585,6 +590,14 @@ impl<T: MustardTransport> MustardNode<T> {
     ) {
         self.job_capabilities_rx = Some(rx);
         self.refresh_own_job_capabilities();
+    }
+
+    /// Say whether this node's `[ingress]` is enabled. Its own directory
+    /// lists it too, since its own extension never comes back.
+    pub fn set_ingress(&mut self, enabled: bool) {
+        self.ingress = enabled;
+        self.directory.ingress.insert(self.node_id.clone(), enabled);
+        self.publish_directory();
     }
 
     /// Wire this node's recovery fence (#424): every outgoing extension then
@@ -685,6 +698,7 @@ impl<T: MustardTransport> MustardNode<T> {
             recovery_id: recovery_claim.and_then(|claim| claim.id),
             jobs: self.own_job_capabilities(),
             hmac: [0u8; 32],
+            ingress: self.ingress,
         })
     }
 
@@ -2687,6 +2701,7 @@ mod tests {
                 recovery_epoch: None,
                 recovery_id: None,
                 jobs: None,
+                ingress: true,
                 hmac: [0u8; 32],
             });
             node.publish_directory();
@@ -4535,6 +4550,7 @@ mod tests {
                 recovery_epoch: None,
                 recovery_id: None,
                 jobs: None,
+                ingress: true,
                 hmac: [0u8; 32],
             });
             message
@@ -4633,6 +4649,7 @@ mod tests {
             recovery_epoch: None,
             recovery_id: None,
             jobs: None,
+            ingress: true,
             hmac: [0u8; 32],
         };
 
@@ -4702,6 +4719,7 @@ mod tests {
                 recovery_epoch: None,
                 recovery_id: None,
                 jobs: None,
+                ingress: true,
                 hmac: [0u8; 32],
             });
             message
@@ -4749,6 +4767,7 @@ mod tests {
             recovery_epoch: None,
             recovery_id: None,
             jobs: None,
+            ingress: true,
             hmac: [0u8; 32],
         });
         node.handle_message(addr(2), msg).await;
@@ -4819,6 +4838,30 @@ mod tests {
             Some(&job_summary(true)),
             "n1 must learn n2's job capabilities from gossip"
         );
+    }
+
+    /// A query for an app's request counts asks the nodes that say here that
+    /// they serve ingress, this one included.
+    #[tokio::test(start_paused = true)]
+    async fn whether_a_node_serves_ingress_reaches_a_remote_member_via_gossip() {
+        for enabled in [true, false] {
+            let net = InMemoryNetwork::new();
+            let t1 = net.register(addr(1)).await;
+            let t2 = net.register(addr(2)).await;
+            let mut node1 = MustardNode::new(NodeId::new("n1"), addr(1), fast_config(), t1);
+            let mut node2 = MustardNode::new(NodeId::new("n2"), addr(2), fast_config(), t2);
+            node2.set_advertised_endpoints(9117, 9445, BTreeMap::new());
+            node2.set_ingress(enabled);
+            node1.set_ingress(!enabled);
+            node1.add_seed(NodeId::new("n2"), addr(2));
+            assert_eq!(node1.directory().ingress.get(&NodeId::new("n2")), None);
+
+            probe_answered_by(&mut node1, answer(&mut node2)).await;
+
+            let heard = &node1.directory().ingress;
+            assert_eq!(heard.get(&NodeId::new("n2")), Some(&enabled));
+            assert_eq!(heard.get(&NodeId::new("n1")), Some(&!enabled));
+        }
     }
 
     /// #788: a node counts itself. The leader is a member too, and its own
@@ -5584,6 +5627,7 @@ mod tests {
                 recovery_epoch: Some(epoch),
                 recovery_id: None,
                 jobs: None,
+                ingress: true,
                 hmac: [0u8; 32],
             });
             message
@@ -5618,6 +5662,7 @@ mod tests {
             recovery_epoch: Some(9),
             recovery_id: None,
             jobs: None,
+            ingress: true,
             hmac: [0u8; 32],
         });
         node.handle_message(addr(2), message).await;
@@ -6214,6 +6259,7 @@ mod tests {
             recovery_epoch: Some(1),
             recovery_id: None,
             jobs: None,
+            ingress: true,
             hmac: [0u8; 32],
         });
 

@@ -553,6 +553,7 @@ mod tests {
             recovery_epoch: None,
             recovery_id: None,
             jobs: None,
+            ingress: true,
             hmac: [0u8; 32],
         }
     }

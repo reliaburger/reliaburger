@@ -797,6 +797,7 @@ async fn roster(
                 address: "127.0.0.1:1".parse().unwrap(),
                 api_advertised: true,
                 jobs: None,
+                ingress: None,
             },
             gossip_address: "127.0.0.1:2".parse().unwrap(),
             state: *state,

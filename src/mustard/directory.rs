@@ -64,6 +64,9 @@ pub struct NodeDirectory {
     /// advertises no summary has no entry: the leader treats it as one that
     /// might run anything, never as one that runs nothing.
     pub jobs: HashMap<NodeId, JobCapabilities>,
+    /// Whether each node's `[ingress]` is enabled, as it says itself. A node
+    /// nobody has heard it from has no entry, and might serve ingress.
+    pub ingress: HashMap<NodeId, bool>,
     /// Best known leader: newest recovery epoch first, then highest term.
     pub leader: Option<LeaderHint>,
     /// When [`leader`](Self::leader) was last heard fresh: the moment its
@@ -128,6 +131,11 @@ impl NodeDirectory {
             Some(jobs) => self.jobs.insert(extension.node_id.clone(), jobs) != Some(jobs),
             None => self.jobs.remove(&extension.node_id).is_some(),
         };
+        let ingress = Some(extension.ingress);
+        changed |= self
+            .ingress
+            .insert(extension.node_id.clone(), extension.ingress)
+            != ingress;
         let claim = extension.recovery_epoch.map(|epoch| RecoveryClaim {
             epoch,
             id: extension.recovery_id,
@@ -266,6 +274,7 @@ impl NodeDirectory {
             self.disk_pressured.remove(node_id);
             self.recovery_claims.remove(node_id);
             self.jobs.remove(node_id);
+            self.ingress.remove(node_id);
         }
         self.endpoints.len() != before
     }
@@ -295,6 +304,7 @@ mod tests {
             recovery_epoch: None,
             recovery_id: None,
             jobs: None,
+            ingress: true,
             hmac: [0u8; 32],
         }
     }
@@ -314,6 +324,7 @@ mod tests {
             recovery_epoch: None,
             recovery_id: None,
             jobs: None,
+            ingress: true,
             hmac: [0u8; 32],
         }
     }
@@ -330,6 +341,7 @@ mod tests {
             recovery_epoch: None,
             recovery_id: None,
             jobs: None,
+            ingress: true,
             hmac: [0u8; 32],
         }
     }
