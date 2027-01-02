@@ -14,6 +14,8 @@
 
 #[path = "support/bun_process.rs"]
 mod bun_process;
+// Linux only: elsewhere nothing is mounted, and its helpers would be dead code.
+#[cfg(target_os = "linux")]
 #[path = "support/fixture_dir.rs"]
 mod fixture_dir;
 
@@ -46,12 +48,6 @@ impl Drop for Cleanup {
     fn drop(&mut self) {
         drop(self.bun.take());
         host::clean(&self.root);
-        // The job's overlay and each workload's identity tmpfs are still
-        // mounted beneath the root, and `TempDir` can't remove a mount point
-        // and says nothing when it fails. So unmount and remove it here.
-        if let Err(error) = fixture_dir::clear_fixture_dir(&self.root) {
-            eprintln!("could not clear {}: {error}", self.root.display());
-        }
     }
 }
 
@@ -69,6 +65,12 @@ mod host {
         delete_runc_containers(&root.join("data"));
         remove_network(&format!("{}__", super::NAMESPACE));
         remove_cgroup_tree(&Path::new("/sys/fs/cgroup/reliaburger").join(super::NAMESPACE));
+        // The job's overlay and each workload's identity tmpfs are still
+        // mounted beneath the root, and `TempDir` can't remove a mount point
+        // and says nothing when it fails. So unmount and remove it here.
+        if let Err(error) = super::fixture_dir::clear_fixture_dir(root) {
+            eprintln!("could not clear {}: {error}", root.display());
+        }
     }
 
     /// SIGKILL every process whose command line names a path under the root:
