@@ -153,11 +153,15 @@ pub enum UpgradeError {
     /// [`UpgradeError::InvalidMarker`] message) nor the boot pointer. Bun
     /// can't verify the upgrade or tell which version to go back to, so it
     /// refuses to start.
+    ///
+    /// The one error here that is sentences and not a clause: it is the
+    /// whole of what `bun` prints before it exits, and says what to do.
     #[error(
-        "an upgrade is in flight and its record can't be read: {marker}; \
-         boot pointer {pointer}: {pointer_reason}; refusing to start, because this Bun can \
-         neither verify the upgrade nor tell which version to go back to; both files are \
-         left as they are"
+        "an upgrade is in flight on this node, and neither of its two records can be read: \
+         {marker}; boot pointer {pointer}: {pointer_reason}. Bun won't start, because it \
+         can't check the upgrade or tell which version to go back to. Nothing was changed. \
+         Point the bun symlink at the version you want to run, move both files somewhere \
+         safe, and start Bun again"
     )]
     UpgradeRecordUnreadable {
         marker: String,

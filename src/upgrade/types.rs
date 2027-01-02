@@ -79,12 +79,29 @@ pub enum UpgradeOutcome {
     Abandoned,
 }
 
+/// An upgrade record that is on this node's disk and that its Bun can't
+/// read: the file, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadableRecord {
+    /// The file's path on the node.
+    pub file: String,
+    /// Why it can't be read, with the schema number found and the numbers
+    /// this Bun reads.
+    pub reason: String,
+}
+
 /// Node-level upgrade status for `GET /v1/upgrade/status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeUpgradeStatus {
     pub running_version: BinaryVersion,
     /// The in-flight marker, if an upgrade is underway on this node.
     pub in_flight: Option<UpgradeMarker>,
+    /// The marker, when it is there and this Bun can't read it: `in_flight`
+    /// is then `None`, and doesn't mean "no upgrade" (#3491). Always in the
+    /// answer, `null` when there is nothing to say; a reader that finds no
+    /// such field asked a Bun that predates it.
+    #[serde(default)]
+    pub in_flight_unreadable: Option<UnreadableRecord>,
     /// Most recent history entries, newest last (bounded).
     pub history: Vec<UpgradeHistoryEntry>,
 }

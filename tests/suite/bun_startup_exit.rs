@@ -166,10 +166,12 @@ fn bun_refuses_to_start_when_an_upgrade_record_cannot_be_read() {
     assert!(!output.status.success(), "bun unexpectedly succeeded");
     let stderr = String::from_utf8_lossy(&output.stderr);
     for expected in [
-        "upgrade startup recovery failed: an upgrade is in flight and its record can't be read",
+        "upgrade startup recovery failed: an upgrade is in flight on this node, and neither of \
+         its two records can be read",
         &marker.display().to_string(),
         &pointer.display().to_string(),
-        "refusing to start",
+        "Bun won't start, because it can't check the upgrade",
+        "Nothing was changed.",
     ] {
         assert!(
             stderr.contains(expected),

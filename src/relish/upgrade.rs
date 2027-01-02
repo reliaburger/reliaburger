@@ -1278,7 +1278,7 @@ fn render_node_status(node: &serde_json::Value) -> String {
                 marker["boot_attempts"].as_u64().unwrap_or(0),
             );
         }
-        None => out.push_str("no upgrade in flight\n"),
+        None => out.push_str(&render_unreadable_record(node.get("in_flight_unreadable"))),
     }
     for entry in node["history"].as_array().into_iter().flatten() {
         let _ = writeln!(
@@ -1291,6 +1291,25 @@ fn render_node_status(node: &serde_json::Value) -> String {
         );
     }
     out
+}
+
+/// The "in flight" line when the node's answer has no marker, from its
+/// `in_flight_unreadable` (#3491). `null`, or no such field (a Bun that
+/// predates it), is no upgrade in flight. A record the node can't read is
+/// named with its file and reason. Anything else is a form this relish
+/// doesn't know, which is said and never read as "no upgrade in flight".
+fn render_unreadable_record(unreadable: Option<&serde_json::Value>) -> String {
+    let Some(unreadable) = unreadable.filter(|value| !value.is_null()) else {
+        return "no upgrade in flight\n".to_string();
+    };
+    match (unreadable["file"].as_str(), unreadable["reason"].as_str()) {
+        (Some(file), Some(reason)) => {
+            format!("in flight: an upgrade record this node can't read: {file}: {reason}\n")
+        }
+        _ => "in flight: unknown: this node reports an upgrade record in a form this relish \
+              doesn't know\n"
+            .to_string(),
+    }
 }
 
 /// Enum JSON comes as `"Completed"` or `{"Paused": {"reason": ...}}`;
@@ -1667,6 +1686,65 @@ mod tests {
             ],
         });
         insta::assert_snapshot!(render_node_status(&node));
+    }
+
+    /// A marker the node can't read is an upgrade record, not "no upgrade
+    /// in flight": the line names the file and the reason.
+    #[test]
+    fn node_status_names_an_upgrade_record_the_node_cannot_read() {
+        let node = serde_json::json!({
+            "running_version": "v0.1.0",
+            "in_flight": null,
+            "in_flight_unreadable": {
+                "file": "/var/lib/reliaburger/upgrade/marker.json",
+                "reason": "schema 2 (this Bun reads schema 1): unknown variant `Draining`",
+            },
+            "history": [],
+        });
+        assert_eq!(
+            render_node_status(&node),
+            "running: v0.1.0\n\
+             in flight: an upgrade record this node can't read: \
+             /var/lib/reliaburger/upgrade/marker.json: schema 2 (this Bun reads schema 1): \
+             unknown variant `Draining`\n"
+        );
+    }
+
+    /// What this relish can't read of the node's answer is never "no
+    /// upgrade in flight"; an answer without the field (a Bun that
+    /// predates it) still renders.
+    #[test]
+    fn node_status_never_reads_an_unknown_record_as_nothing_in_flight() {
+        for unknown in [
+            serde_json::json!("marker.json"),
+            serde_json::json!({ "path": "/x", "why": "later shape" }),
+            serde_json::json!(true),
+        ] {
+            let node = serde_json::json!({
+                "running_version": "v0.1.0",
+                "in_flight": null,
+                "in_flight_unreadable": unknown,
+                "history": [],
+            });
+            let rendered = render_node_status(&node);
+            assert!(!rendered.contains("no upgrade in flight"), "{rendered}");
+            assert!(
+                rendered.contains(
+                    "in flight: unknown: this node reports an upgrade record in a form this \
+                     relish doesn't know"
+                ),
+                "{rendered}"
+            );
+        }
+        let older = serde_json::json!({
+            "running_version": "v0.1.0",
+            "in_flight": null,
+            "history": [],
+        });
+        assert_eq!(
+            render_node_status(&older),
+            "running: v0.1.0\nno upgrade in flight\n"
+        );
     }
 
     #[test]

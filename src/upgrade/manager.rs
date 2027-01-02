@@ -28,7 +28,8 @@ use super::marker::{
 use super::signing::{self, PublicKey, SignatureEnvelope};
 use super::store::BinaryStore;
 use super::types::{
-    BinarySource, NodeUpgradeStatus, UpgradeDirective, UpgradeHistoryEntry, UpgradeOutcome,
+    BinarySource, NodeUpgradeStatus, UnreadableRecord, UpgradeDirective, UpgradeHistoryEntry,
+    UpgradeOutcome,
 };
 use super::version::BinaryVersion;
 use crate::schema_floor::SchemaFloor;
@@ -1006,7 +1007,25 @@ impl UpgradeManager {
             StartupDecision::NormalBoot => Ok(StartupAction::Continue { verify: None }),
 
             StartupDecision::VerifyUpgrade { marker } => {
-                marker.store(&self.marker_path)?;
+                if let Err(error) = marker.store(&self.marker_path) {
+                    // The marker reads, so the version to go back to is
+                    // known. A boot that can't be counted can't be held
+                    // to its budget, and a full disk shouldn't leave the
+                    // node down: go back. Only a revert that fails is a
+                    // refusal. The marker stays as it was, and the
+                    // previous version completes the revert from it.
+                    crate::diag!(
+                        "bun: upgrade {} to {}: cannot save this boot in the upgrade marker \
+                         {}: {error}; a boot that isn't counted can't be verified, so this \
+                         Bun reverts to {}",
+                        marker.upgrade_id,
+                        marker.target_version,
+                        self.marker_path.display(),
+                        marker.previous_version
+                    );
+                    self.store.activate(&marker.previous_version)?;
+                    return Ok(StartupAction::ExecPrevious);
+                }
                 Ok(StartupAction::Continue {
                     verify: Some(marker),
                 })
@@ -1569,9 +1588,29 @@ fn status_from_files(
     history_path: &Path,
     running_version: BinaryVersion,
 ) -> NodeUpgradeStatus {
+    // A marker that can't be read is said so, never dropped: `in_flight:
+    // null` alone would read as "no upgrade" (#3491).
+    let (in_flight, in_flight_unreadable) = match UpgradeMarker::load(marker_path) {
+        Ok(marker) => (marker, None),
+        Err(UpgradeError::InvalidMarker { path, reason }) => (
+            None,
+            Some(UnreadableRecord {
+                file: path.display().to_string(),
+                reason,
+            }),
+        ),
+        Err(other) => (
+            None,
+            Some(UnreadableRecord {
+                file: marker_path.display().to_string(),
+                reason: other.to_string(),
+            }),
+        ),
+    };
     NodeUpgradeStatus {
         running_version,
-        in_flight: UpgradeMarker::load(marker_path).ok().flatten(),
+        in_flight,
+        in_flight_unreadable,
         history: read_history_file(history_path),
     }
 }
@@ -3789,8 +3828,8 @@ mod tests {
         };
         assert!(
             message.starts_with(
-                "upgrade startup recovery failed: an upgrade is in flight and its record \
-                 can't be read: invalid upgrade marker "
+                "upgrade startup recovery failed: an upgrade is in flight on this node, and \
+                 neither of its two records can be read: invalid upgrade marker "
             ),
             "{message}"
         );
@@ -3921,6 +3960,160 @@ mod tests {
         assert!(pointer_exists(&fixture));
         manager.commit(&marker).unwrap();
         assert!(!pointer_exists(&fixture), "commit left the pointer");
+    }
+
+    /// Make the fixture's upgrade directory read-only, so the marker in it
+    /// can be read and not rewritten, as on a full disk. `false` if this
+    /// user writes there anyway (root).
+    fn make_the_marker_unwritable(fixture: &Fixture) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = fixture.manager.marker_path.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let unwritable = std::fs::write(directory.join("probe"), b"").is_err();
+        if !unwritable {
+            eprintln!("skipped: root writes into a directory of mode 555");
+        }
+        unwritable
+    }
+
+    fn make_the_marker_writable(fixture: &Fixture) {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = fixture.manager.marker_path.parent().unwrap();
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The marker reads, and the boot it counts can't be saved (a full
+    /// disk, here a read-only directory). A boot nobody counted can't be
+    /// verified against its budget, and the marker names the version that
+    /// ran before, so startup recovery goes back to it. A node with a full
+    /// disk stays up on the version it had.
+    #[tokio::test]
+    async fn a_counted_boot_that_cannot_be_saved_reverts_to_the_previous_version() {
+        let fixture = fixture();
+        swap_without_exec(&fixture).await;
+        let marker_path = fixture.manager.marker_path.clone();
+        let bytes = std::fs::read(&marker_path).unwrap();
+        if !make_the_marker_unwritable(&fixture) {
+            return;
+        }
+
+        // The early count can't save it either, and leaves the decision.
+        let early = count_upgrade_boot(&fixture.binary_dir.join("bun"), &v("0.2.0"));
+        assert!(early.is_err(), "{early:?}");
+        let action = manager_running(&fixture, "0.2.0").startup_action(&EarlyBoot::Uncounted);
+        make_the_marker_writable(&fixture);
+
+        assert_eq!(action.unwrap(), StartupAction::ExecPrevious);
+        assert_eq!(symlink_target(&fixture), "bun-v0.1.0");
+        assert_eq!(std::fs::read(&marker_path).unwrap(), bytes);
+        // The previous version then completes the revert from the marker.
+        assert_eq!(
+            fixture
+                .manager
+                .startup_action(&EarlyBoot::Uncounted)
+                .unwrap(),
+            StartupAction::Continue { verify: None }
+        );
+        assert_eq!(
+            fixture.manager.reverted_upgrade_ids().await.unwrap(),
+            vec!["up-early".to_string()]
+        );
+    }
+
+    /// The same, with the previous binary gone from the store: the revert
+    /// itself fails, and only then does Bun refuse to start.
+    #[tokio::test]
+    async fn a_counted_boot_that_cannot_be_saved_refuses_only_when_the_revert_fails() {
+        let fixture = fixture();
+        swap_without_exec(&fixture).await;
+        std::fs::remove_file(fixture.binary_dir.join("bun-v0.1.0")).unwrap();
+        if !make_the_marker_unwritable(&fixture) {
+            return;
+        }
+
+        let action = manager_running(&fixture, "0.2.0").startup_action(&EarlyBoot::Uncounted);
+        make_the_marker_writable(&fixture);
+
+        assert!(
+            matches!(&action, Err(UpgradeError::UnknownVersion { version }) if *version == v("0.1.0")),
+            "{action:?}"
+        );
+        assert_eq!(symlink_target(&fixture), "bun-v0.2.0");
+        assert!(matches!(startup_step(action), StartupStep::Refuse { .. }));
+    }
+
+    /// `/v1/upgrade/status` for a marker nobody can read: not an upgrade
+    /// in flight it can describe, and not "none" either. The answer names
+    /// the file and the reason.
+    #[tokio::test]
+    async fn the_status_names_a_marker_it_cannot_read() {
+        let fixture = fixture();
+        assert_eq!(
+            fixture.manager.status().await.unwrap().in_flight_unreadable,
+            None
+        );
+        swap_without_exec(&fixture).await;
+        let readable = fixture.manager.status().await.unwrap();
+        assert!(readable.in_flight.is_some());
+        assert_eq!(readable.in_flight_unreadable, None);
+        assert!(
+            serde_json::to_value(&readable).unwrap()["in_flight_unreadable"].is_null(),
+            "the field is always in the answer"
+        );
+
+        write_marker_from_a_later_release(&fixture);
+        let status = fixture.manager.status().await.unwrap();
+        assert_eq!(status.in_flight, None);
+        let unreadable = status
+            .in_flight_unreadable
+            .expect("the marker was forgotten");
+        assert_eq!(
+            unreadable.file,
+            fixture.manager.marker_path.display().to_string()
+        );
+        assert!(
+            unreadable
+                .reason
+                .starts_with("schema 2 (this Bun reads schema 1): unknown variant `Draining`"),
+            "{}",
+            unreadable.reason
+        );
+        assert_eq!(fixture.manager.status_blocking().in_flight, None);
+        assert!(
+            fixture
+                .manager
+                .status_blocking()
+                .in_flight_unreadable
+                .is_some()
+        );
+    }
+
+    /// The refusal as `bun` prints it, whole.
+    #[test]
+    fn the_refusal_for_two_unreadable_records_reads_as_sentences() {
+        let error = UpgradeError::UpgradeRecordUnreadable {
+            marker: UpgradeError::InvalidMarker {
+                path: PathBuf::from("/var/lib/reliaburger/upgrade/marker.json"),
+                reason: "schema 2 (this Bun reads schema 1): unknown variant `Draining`".into(),
+            }
+            .to_string(),
+            pointer: PathBuf::from("/usr/local/bin/.bun.upgrade-pending"),
+            pointer_reason: "not JSON: expected value at line 1 column 1".into(),
+        };
+        let StartupStep::Refuse { message } = startup_step(Err(error)) else {
+            panic!("not a refusal");
+        };
+        assert_eq!(
+            message,
+            "upgrade startup recovery failed: an upgrade is in flight on this node, and \
+             neither of its two records can be read: invalid upgrade marker \
+             /var/lib/reliaburger/upgrade/marker.json: schema 2 (this Bun reads schema 1): \
+             unknown variant `Draining`; boot pointer /usr/local/bin/.bun.upgrade-pending: not \
+             JSON: expected value at line 1 column 1. Bun won't start, because it can't check \
+             the upgrade or tell which version to go back to. Nothing was changed. Point the \
+             bun symlink at the version you want to run, move both files somewhere safe, and \
+             start Bun again"
+        );
     }
 
     /// A fixture whose upgrade crash-looped and was pointed back at 0.1.0:

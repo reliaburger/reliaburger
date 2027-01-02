@@ -1336,7 +1336,14 @@ Three decisions shape everything that follows, and each earns its keep against t
    pointer means no swap happened, and the running version boots the same
    way; a pointer that can't be read either makes `bun` refuse to start,
    naming both files. `bun` treats every error from startup recovery as a
-   refusal (`startup_step`), never as a warning.
+   refusal (`startup_step`), never as a warning. A marker that reads and
+   can't be rewritten (a full disk) is no such error: a boot that can't be
+   counted reverts to the marker's previous version, and only a revert
+   that fails is a refusal. `GET /v1/upgrade/status` names a marker it
+   can't read in `in_flight_unreadable` (`{"file", "reason"}`, else
+   `null`), beside an `in_flight` that is then `null`. A field of either
+   file never changes its meaning under the same name: an older reader
+   would misread it with no refusal.
 ```
 
 **Cluster-level upgrade orchestration (leader-side, `src/upgrade/orchestrator.rs`).**

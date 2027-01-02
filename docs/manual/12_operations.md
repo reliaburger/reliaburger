@@ -175,11 +175,17 @@ for "no upgrade". A new version that can't read the marker goes back to the
 previous version at once. The previous version, if it can't read the marker
 either, records the upgrade as reverted (so the rollout pauses, as for any
 revert) and runs, but it takes no new upgrade until you've removed the
-marker: the refusal starts `invalid upgrade marker` and names the file. If
-Bun can read neither file, it refuses to start:
+marker: the refusal starts `invalid upgrade marker` and names the file.
+Asked directly, such a node's `relish upgrade status` says `in flight: an
+upgrade record this node can't read`, with the file and the reason, and
+never `no upgrade in flight`; in `-o json` that is `in_flight_unreadable`,
+beside an `in_flight` of `null`. A marker Bun can read but can't update, as
+on a full disk, doesn't stop the node either: the new version can't count
+its boot, so it goes back to the previous one. If Bun can read neither
+file, it refuses to start:
 
 ```
-upgrade startup recovery failed: an upgrade is in flight and its record can't be read: invalid upgrade marker /var/lib/reliaburger/upgrade/marker.json: schema 2 (this Bun reads schema 1): unknown variant `Draining`, ...; boot pointer /usr/local/bin/.bun.upgrade-pending: cannot read it: Permission denied (os error 13); refusing to start, because this Bun can neither verify the upgrade nor tell which version to go back to; both files are left as they are
+upgrade startup recovery failed: an upgrade is in flight on this node, and neither of its two records can be read: invalid upgrade marker /var/lib/reliaburger/upgrade/marker.json: schema 2 (this Bun reads schema 1): unknown variant `Draining`, ...; boot pointer /usr/local/bin/.bun.upgrade-pending: cannot read it: Permission denied (os error 13). Bun won't start, because it can't check the upgrade or tell which version to go back to. Nothing was changed. Point the bun symlink at the version you want to run, move both files somewhere safe, and start Bun again
 ```
 
 Nothing ends that by itself unless the read starts working again. Look at

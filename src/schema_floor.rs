@@ -11,6 +11,15 @@
 //! don't know), so a higher number is read too, and refused only if it
 //! doesn't decode. Either refusal says the number found and the numbers
 //! read; the caller adds the file's path.
+//!
+//! The floor rule has another half, which nothing here can check: a field
+//! never changes its meaning under the same name. A reader below the
+//! writer's number decodes the field as it always did, so a changed
+//! meaning (another unit, another set of values under the old type) is
+//! misread silently, with no refusal to notice. A release that needs a
+//! new meaning adds a field with a new name and leaves the old one as it
+//! was; if it can't, it raises the floor's `oldest`, and older files are
+//! refused by number.
 
 use serde::de::DeserializeOwned;
 
