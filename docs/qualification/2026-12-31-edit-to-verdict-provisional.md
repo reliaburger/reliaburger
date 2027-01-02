@@ -4,6 +4,8 @@
 environment variable to knowing whether it worked, and where the time goes.
 Part of [#3373](https://github.com/reliaburger/reliaburger/issues/3373).
 
+> **Replaced by the [quiet run](2027-01-01-edit-to-verdict.md) of 1 January 2027.**
+>
 > **Status: provisional.** Other builds ran on the host throughout (load
 > average 8 to 24 on 18 cores), our own measurements
 > [overlapped](#the-runs-overlapped), and runc and k3s ran on one node only.

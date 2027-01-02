@@ -665,6 +665,13 @@ status lists each under `stopped`, never as moved. Until the node has finished s
 one, the status lists it under `stopping` too, and the node isn't drained
 yet.
 
+**An app with several replicas is the exception.** A forced drain of a node that
+holds one of them forgets that replica's home, so after `relish uncordon` it can
+start on another node with a new, empty volume, while the old one stays on the
+drained node and may be listed as orphaned. Don't delete it. Drain such a node
+with `--move-volumes` and without `--force`, or with a plain `relish drain`
+([#3488](https://github.com/reliaburger/reliaburger/issues/3488)).
+
 A replica that could move, but that no other node can take, is listed as
 `waiting`, with the scheduler's reason. That happens when the app requires a
 label only this node has, when no other node has room, or when every other

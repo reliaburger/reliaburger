@@ -1,0 +1,7 @@
+nowake stopped: None
+raft commit by phase (the leader's tail): [{"phase": "council-alone", "latency": {"count": 10, "errors": 0, "p50": 17.414, "p90": 23.26, "p99": 27.928, "max": 27.928}}, {"phase": "join", "latency": {"count": 77, "errors": 0, "p50": 20.914, "p90": 31.236, "p99": 38.27, "max": 38.27}}, {"phase": "deploy", "latency": {"count": 19, "errors": 0, "p50": 33.153, "p90": 49.798, "p99": 61.051, "max": 61.051}}, {"phase": "steady", "latency": {"count": 59, "errors": 0, "p50": 15.779, "p90": 19.065, "p99": 28.935, "max": 28.935}}, {"phase": "churn", "latency": {"count": 17, "errors": 0, "p50": 18.512, "p90": 30.648, "p99": 32.773, "max": 32.773}}]
+one app everywhere: apply 14 first 1022 all 9623 ms
+TRACE many apply [Some(3277.081)] ms, last of 300 running after 6721 ms, all: true
+report admissions refused: 0
+ticks (all three members) 306 late >100 ms: 0 missed, late >=2 s: 0 worst 13 ms
+plans refused and retried: 5 ; passes given up: 2
