@@ -2425,6 +2425,24 @@ pub enum ReferencePhase {
 
 (In the code's vocabulary, an *obligation* is simply cleanup somebody still owes.) To release an address, Bun checks that the backend really is gone from the live service map, writes `ReleaseAuthorised` to disk, *then* asks the runtime to release it, and only after the runtime acknowledges does it forget the entry. Crash anywhere in that sequence and the next Bun finds either a `Held` entry (it hasn't released yet, and must prove withdrawal again) or a `ReleaseAuthorised` one (it can replay the release, even if the leader is unreachable). There's no state where the address is free but nobody remembers why.
 
+That last sentence has a catch, and a release gate found it (#3528). "Free" and "forgotten" are two steps, and they aren't taken together: the runtime frees the slot first, and the write that forgets the journal entry comes later, possibly in a later turn of the loop. In between, the runtime is entitled to hand the same slot to the next container that asks. When a test fault made 27 containers on one node restart at once, one of them was given a slot whose old owner was still in the journal as `ReleaseAuthorised`. The journal refuses to name one slot twice, the restart read that as a final refusal, and the container stayed down until the cluster was restarted.
+
+The fix treats the two cases differently, by the old owner's phase:
+
+```rust
+if phase != ReferencePhase::ReleaseAuthorised {
+    return Err(refuse(format!("network slot {slot} is held by {holder}")));
+}
+// ... remember when this reference began to wait ...
+if now.duration_since(since) < self.slot_release_patience {
+    return Ok(true); // the caller answers `Landing::InFlight`
+}
+```
+
+A `Held` entry is a real conflict: two live containers claim one address, and the start is refused at once. A `ReleaseAuthorised` entry is on its way out, so the start answers `Landing::InFlight`, the answer it already gives while a slow journal write is in flight, and whoever asked asks again a moment later. Nothing new had to be built for the waiting: deploys and restarts both go through `retain_network_reference`, and both already knew how to ask again.
+
+Two details matter. The wait has a limit (a minute), after which the start is refused with an error that names the slot and the instance still recorded for it, because a start that waits for ever in silence is worse than one that fails loudly. And the agent remembers the wait by the whole reference, not only the instance: `slot_release_waits` maps an `InstanceId` to a `(NetworkReference, Instant)` tuple, and the `match` guard `Some((waiting, since)) if waiting == reference` only continues a wait for exactly the same reference. Another generation of the instance begins a new wait, so a wait somebody abandoned an hour ago can't make the next start look overdue.
+
 Saving is synchronous file I/O, which must not run on the async executor, and it must not be abandoned halfway if the caller gives up waiting. The journal handles both by giving itself away:
 
 ```rust

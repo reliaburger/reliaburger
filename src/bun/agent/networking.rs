@@ -312,6 +312,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         id: &InstanceId,
         remote: Option<&crate::onion::producer::ProducerReleaseConfirmation>,
     ) -> Result<(), BunError> {
+        // A start of this instance that was waiting for a slot (#3528) is
+        // over once the instance retires.
+        self.slot_release_waits.remove(id);
         // The runtime answers these under the instance's lifecycle lock, and
         // on runc the health sweep's and status reader's state reads queue
         // for it too, so either call can take longer than a turn (#387). Each
