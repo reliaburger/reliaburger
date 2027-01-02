@@ -510,7 +510,7 @@ impl CheckRecord {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::judge::{Disturbance, Doubt, Failure, Measure, Stage, Verdict};
     use super::*;
     use crate::proposal::AppRevision;
@@ -538,7 +538,7 @@ mod tests {
     }
 
     /// A check with every optional part, which failed under its fault.
-    fn full() -> CheckRecord {
+    pub(in crate::check) fn full() -> CheckRecord {
         let spec = |image: &str| toml::from_str(&format!("image = \"{image}\"")).unwrap();
         let web = AppId::new("web", "shop");
         CheckRecord {
