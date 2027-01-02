@@ -775,21 +775,9 @@
   },
   {
     "source": "tests/council_disaster_recovery.rs",
-    "function": "trigger_elect_advances_the_term_and_leadership_settles",
+    "function": "a_voter_restarted_while_the_first_node_is_dead_finds_the_running_one",
     "binary": "reliaburger::council_disaster_recovery",
-    "test": "trigger_elect_advances_the_term_and_leadership_settles"
-  },
-  {
-    "source": "tests/council_disaster_recovery.rs",
-    "function": "pressured_leader_resigns_and_leadership_moves",
-    "binary": "reliaburger::council_disaster_recovery",
-    "test": "pressured_leader_resigns_and_leadership_moves"
-  },
-  {
-    "source": "tests/council_disaster_recovery.rs",
-    "function": "leadership_moves_off_the_leader_every_time_under_write_load",
-    "binary": "reliaburger::council_disaster_recovery",
-    "test": "leadership_moves_off_the_leader_every_time_under_write_load"
+    "test": "a_voter_restarted_while_the_first_node_is_dead_finds_the_running_one"
   },
   {
     "source": "tests/council_disaster_recovery.rs",
@@ -805,9 +793,21 @@
   },
   {
     "source": "tests/council_disaster_recovery.rs",
+    "function": "leadership_moves_off_the_leader_every_time_under_write_load",
+    "binary": "reliaburger::council_disaster_recovery",
+    "test": "leadership_moves_off_the_leader_every_time_under_write_load"
+  },
+  {
+    "source": "tests/council_disaster_recovery.rs",
     "function": "old_voters_returning_after_recovery_cannot_form_a_quorum",
     "binary": "reliaburger::council_disaster_recovery",
     "test": "old_voters_returning_after_recovery_cannot_form_a_quorum"
+  },
+  {
+    "source": "tests/council_disaster_recovery.rs",
+    "function": "pressured_leader_resigns_and_leadership_moves",
+    "binary": "reliaburger::council_disaster_recovery",
+    "test": "pressured_leader_resigns_and_leadership_moves"
   },
   {
     "source": "tests/council_disaster_recovery.rs",
@@ -832,6 +832,18 @@
     "function": "stop_waits_for_a_lingering_task_to_release_the_raft_store",
     "binary": "reliaburger::council_disaster_recovery",
     "test": "stop_waits_for_a_lingering_task_to_release_the_raft_store"
+  },
+  {
+    "source": "tests/council_disaster_recovery.rs",
+    "function": "trigger_elect_advances_the_term_and_leadership_settles",
+    "binary": "reliaburger::council_disaster_recovery",
+    "test": "trigger_elect_advances_the_term_and_leadership_settles"
+  },
+  {
+    "source": "tests/council_disaster_recovery.rs",
+    "function": "voters_restarted_while_the_first_node_is_dead_find_each_other",
+    "binary": "reliaburger::council_disaster_recovery",
+    "test": "voters_restarted_while_the_first_node_is_dead_find_each_other"
   },
   {
     "source": "tests/council_self_healing.rs",
