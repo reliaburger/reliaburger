@@ -101,7 +101,7 @@ class Clients(unittest.TestCase):
 
     def test_what_an_app_carries_as_a_secret_stays_out_of_the_history(self):
         changer = self.changer(N1)
-        changer.deploy(changer.busy)
+        changer.deploy(changer.busy.now)
         self.assertIn("TORTURE_SECRET", self.api.asked[0][2])
         self.assertNotIn("ENC[", self.path.read_text())
 
@@ -112,6 +112,57 @@ class Clients(unittest.TestCase):
         call, answer = lines(self.path)
         self.assertEqual((answer["outcome"], "claim" in answer, "status" in answer), ("unknown", False, False))
         self.assertIn("TimeoutError", answer["error"])
+
+    def test_a_name_that_may_still_change_is_never_used_again_and_still_read(self):
+        changer = self.changer(N1)
+        changer.change_app(changer.busy)
+        self.api.answers = [TimeoutError("timed out")]
+        changer.change_app(changer.busy)
+        changer.change_app(changer.busy)
+        calls = [entry for entry in lines(self.path) if entry["event"] == "call"]
+        self.assertEqual([entry["apps"][0]["app"] for entry in calls],
+                         ["torture-1-busy-1", "torture-1-busy-1", "torture-1-busy-2"])
+        self.assertEqual(calls[-1]["op"], "deploy")
+        self.assertIn("torture-1-busy-1", self.session.readable(0))
+
+    def test_a_refused_change_keeps_its_name(self):
+        self.api.answers = [(503, json.dumps({"error": changes.NOTHING_WRITTEN[0]}))]
+        changer = self.changer(N1)
+        changer.change_app(changer.busy)
+        self.assertEqual(lines(self.path)[1]["outcome"], "refused")
+        self.assertEqual(changer.busy.now, "torture-1-busy-1")
+
+    def test_too_many_names_left_behind_are_deleted_oldest_first_and_once(self):
+        changer = self.changer(N1)
+        for _ in range(changes.MOST_LEFT + 1):
+            changer.busy.leave()
+        self.api.answers = [TimeoutError("timed out")]
+        changer.step()
+        call, answer = lines(self.path)
+        self.assertEqual((call["op"], call["apps"][0]["app"], answer["outcome"]), ("delete", "torture-1-busy-1", "unknown"))
+        self.assertFalse(changer.tidy())
+        # It's read now and then, and at the end.
+        self.assertIn("torture-1-busy-1", self.session.readable(0))
+        self.assertIn("torture-1-busy-1", self.session.every_app())
+
+    def test_a_run_picked_up_again_goes_on_with_new_names(self):
+        changer = self.changer(N1)
+        changer.change_app(changer.busy)
+        again = changes.Recorder(self.path)
+        self.addCleanup(again.file.close)
+        later = changes.Changer(1, changes.Session(again, self.api, NODES, [], 10, threading.Event()), random.Random(1), N1)
+        self.assertEqual((later.busy.now, later.busy.left), ("torture-1-busy-2", ["torture-1-busy-1"]))
+        self.assertEqual(later.calm.now, "torture-1-calm-1")
+
+    def test_a_policy_that_may_still_change_is_never_used_again(self):
+        changer = self.changer(N1, policies=True)
+        self.api.answers = [TimeoutError("timed out")]
+        changer.change_policy()
+        used, = lines(self.path)[0]["entries"]
+        for _ in range(30):
+            changer.change_policy()
+        later = {name for entry in lines(self.path)[2:] if entry["event"] == "call" for name in entry["entries"]}
+        self.assertNotIn(used, later)
 
     def test_a_node_of_its_own_is_the_only_one_a_client_asks(self):
         changer = self.changer(N2, policies=True)
@@ -126,7 +177,8 @@ class Clients(unittest.TestCase):
         calls = [entry for entry in lines(self.path) if entry["event"] == "call"]
         self.assertEqual({entry["op"] for entry in calls}, {"deploy", "scale", "delete", "config"})
         self.assertEqual({entry["action"] for entry in calls if entry["op"] == "config"}, {"add", "remove"})
-        self.assertEqual({app["app"] for entry in calls for app in entry.get("apps", ())}, set(changes.worker_apps(1)))
+        self.assertEqual({app["app"] for entry in calls for app in entry.get("apps", ())},
+                         {"torture-1-busy-1", "torture-1-calm-1"})
         self.assertEqual({entry["node"] for entry in calls}, set(NODES))
 
     def test_every_line_follows_the_format(self):
@@ -149,8 +201,8 @@ class Clients(unittest.TestCase):
     def test_a_removed_app_is_seen_as_unknown_to_the_cluster(self):
         changer = self.changer(N1)
         changer.change_app(changer.busy)
-        changer.delete(changer.busy)
-        self.session.read_app(N3, changer.busy)
+        changer.delete(changer.busy.now)
+        self.session.read_app(N3, changer.busy.now)
         self.assertIs(lines(self.path)[-1]["known"], False)
         # The next change creates it again.
         changer.change_app(changer.busy)
@@ -168,7 +220,7 @@ class Clients(unittest.TestCase):
         self.session.stop.set()
         changes.run_clients(self.session, 1, 0.01, 0.01)
         seen = {(entry["node"], entry["app"]) for entry in lines(self.path) if entry.get("what") == "desired_app"}
-        apps = [app for number in range(1, 5) for app in changes.worker_apps(number)]
+        apps = [f"torture-{number}-{kind}-1" for number in range(1, 5) for kind in ("busy", "calm")]
         self.assertEqual(seen, {(node, app) for node in NODES for app in apps})
 
 
@@ -183,9 +235,21 @@ class Answers(unittest.TestCase):
                 (200, {"type": "Error", "message": "raft write failed: no quorum"}, "unknown"),
                 (200, {"type": "Error", "message": "unreachable", "status": 502}, "unknown"),
                 (409, "changed meanwhile", "refused"), (404, "no app", "not_found"),
+                *((503, json.dumps({"error": text}), "refused") for text in changes.NOTHING_WRITTEN),
+                (503, '{"error":"failed to update desired state: raft write outcome unknown"}', "unknown"),
+                (500, json.dumps({"error": changes.NOTHING_WRITTEN[0]}), "unknown"),
                 (503, "no leader", "unknown"), (504, "timed out", "unknown"), (None, None, "unknown")):
             with self.subTest(status=status, answer=answer):
                 self.assertEqual(changes.classify(status, answer)[0], outcome)
+
+    def test_the_answers_that_prove_nothing_was_written_are_the_ones_bun_sends(self):
+        sources = "".join((RELEASE.parents[1] / "src" / "bun" / "api" / name).read_text()
+                          for name in ("apply.rs", "upgrade.rs"))
+        # Rust's line continuation leaves out the newline and the indent.
+        sources = re.sub(r"\\\n\s*", "", sources)
+        for text in changes.NOTHING_WRITTEN:
+            with self.subTest(text):
+                self.assertIn(text, sources)
 
     def test_the_files_sent_are_toml(self):
         app = tomllib.loads(changes.manifest("web", "v1", 2, "ENC[AGE:x]"))["app"]["web"]

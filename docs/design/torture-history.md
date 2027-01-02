@@ -124,7 +124,7 @@ answer. They share an `id`.
 | Field of a `call` | Type | Meaning |
 |---|---|---|
 | `id` | integer or string | Unique among the file's calls. Integers are the council client's |
-| `client` | integer or string | Who asked. An integer is one of the council client's threads, which each wait for an answer before they ask again. `changes-1`, `changes-2` and so on are the change clients, which each wait for an answer, or give up on it after about ten seconds, before they ask again. `soak` is the test itself, `jobs` its job program and `soak-controller` a program inside the cluster. Only the integer clients and the change clients are known to do one thing at a time |
+| `client` | integer or string | Who asked. An integer is one of the council client's threads, which each wait for an answer before they ask again. `changes-1`, `changes-2` and so on are the change clients, which each wait for an answer, or give up on it after about half a minute, before they ask again. `soak` is the test itself, `jobs` its job program and `soak-controller` a program inside the cluster. Only the integer clients and the change clients are known to do one thing at a time |
 | `op` | string | What was asked, below |
 | `node` | string | The machine the request was sent to. Any machine can take any request |
 
@@ -420,19 +420,28 @@ as the load on it changes.
 `desired_app` is what the cluster answered when one machine, `node`, was asked
 what one app should be: `namespace`, `app`, `image`, `replicas` and `version`.
 `known` is `false` when the answer was that there's no such app, and then only
-the name is there. The machine passes the question on to the leader, so an
-answer isn't that machine's own copy. Only the change clients read this, about
-once every ten seconds for each app through each machine, and once more through
-another machine after each `ok`.
+the name is there. Every answer comes from the leader, which first checks with
+most of the machines that it still leads. Any other machine passes the question
+on to it. So an answer is never a machine's own copy, and when no leader is
+known, or it can't be reached, there's no answer and no line. Only the change
+clients read this, in rounds: each app in use about every ten seconds through
+each machine, and longer when there are more of them. An app is also read once
+more through another machine after each `ok`.
 
 `node_instances` is what one machine, `node`, says runs on it, in `instances`,
 with the fields above. It asks no other machine. A machine that gave no answer
 leaves no line.
 
 The change clients' apps are in the namespace `torture`, and nobody else
-changes them. `torture-1-busy` and `torture-1-calm` belong to `changes-1`, and
-so on. The client changes the first most of the time and the second now and
-then.
+changes them. `torture-1-busy-1` and `torture-1-calm-1` belong to `changes-1`,
+and so on. The client changes the first most of the time and the second now and
+then. After a change that returned `unknown`, the client doesn't use that name
+again: it goes on with `torture-1-busy-2`. The old app is left as it is, and
+it's still read. Once more than three such apps of one kind have piled up, the
+client deletes the oldest, which is a `delete` like any other and the last call
+about that name. After that it's read only now and then, and once at the end.
+Its policies, `torture-policy-1-1` and so on, are treated the same way. When a
+run is picked up again after a stop, every client starts with new names.
 
 `app_version` is what an app said about itself when it was asked: `namespace`,
 `app`, `version`, `process`, a name that changes whenever its process starts
