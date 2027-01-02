@@ -30,6 +30,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+use super::divergence::Divergence;
 use super::types::{RecoveryClaim, RecoveryId};
 
 /// File under `{data_dir}/raft/` holding this node's epoch claim and fence.
@@ -62,6 +63,9 @@ pub enum FenceState {
         /// The other council's recovery id.
         other_id: RecoveryId,
     },
+    /// EXPERIMENT: this node applied an entry its own council replaced, so
+    /// its state can't be trusted and neither can its vote.
+    Diverged(Divergence),
 }
 
 /// A point-in-time view of the fence.
@@ -100,7 +104,7 @@ impl FenceSnapshot {
     pub fn fenced_by(&self) -> Option<u64> {
         match self.state {
             FenceState::Fenced { newer_epoch } => Some(newer_epoch),
-            FenceState::Split { .. } => Some(self.epoch),
+            FenceState::Split { .. } | FenceState::Diverged(_) => Some(self.epoch),
             _ => None,
         }
     }
@@ -169,16 +173,19 @@ struct FenceRecord {
     recovery_id: Option<RecoveryId>,
     fenced_by: Option<u64>,
     split_with: Option<RecoveryId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diverged: Option<Divergence>,
 }
 
 impl FenceRecord {
     /// The persisted fence as a snapshot. A record that isn't fenced gets
     /// `unfenced`: the caller decides between probing and serving.
     fn snapshot(&self, unfenced: FenceState) -> FenceSnapshot {
-        let state = match (self.split_with, self.fenced_by) {
-            (Some(other_id), _) => FenceState::Split { other_id },
-            (None, Some(newer_epoch)) => FenceState::Fenced { newer_epoch },
-            (None, None) => unfenced,
+        let state = match (self.diverged, self.split_with, self.fenced_by) {
+            (Some(divergence), _, _) => FenceState::Diverged(divergence),
+            (None, Some(other_id), _) => FenceState::Split { other_id },
+            (None, None, Some(newer_epoch)) => FenceState::Fenced { newer_epoch },
+            (None, None, None) => unfenced,
         };
         FenceSnapshot {
             epoch: self.epoch,
@@ -387,6 +394,18 @@ impl RecoveryFence {
         !was_fenced && self.is_fenced()
     }
 
+    /// Fence this node for good: it applied an entry its council replaced.
+    /// Returns `false` when something had already fenced it.
+    pub fn diverge(&self, divergence: Divergence) -> bool {
+        self.state.send_if_modified(|current| {
+            if current.fenced_by().is_some() {
+                return false;
+            }
+            current.state = FenceState::Diverged(divergence);
+            true
+        })
+    }
+
     /// End the startup probe: a probing node starts serving.
     pub fn finish_probe(&self) {
         self.state.send_if_modified(|current| {
@@ -427,6 +446,10 @@ impl RecoveryFence {
             recovery_id: snapshot.recovery_id,
             fenced_by: snapshot.fenced_by(),
             split_with: snapshot.split_with(),
+            diverged: match snapshot.state {
+                FenceState::Diverged(divergence) => Some(divergence),
+                _ => None,
+            },
         };
         let bytes = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
         let staging = file.with_extension("json.tmp");
@@ -473,7 +496,8 @@ fn decide(current: &mut FenceSnapshot, sender: RecoveryClaim) -> Admission {
         FenceState::Serving
         | FenceState::Probing
         | FenceState::Fenced { .. }
-        | FenceState::Split { .. } => {
+        | FenceState::Split { .. }
+        | FenceState::Diverged(_) => {
             fence_if_newer(current, sender.epoch);
             split_if_conflicting(current, sender);
             Admission::Refuse {

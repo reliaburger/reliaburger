@@ -15,6 +15,7 @@ pub mod append_gate;
 pub mod apply;
 pub mod backup;
 pub(crate) mod connection_pool;
+pub mod divergence;
 pub mod durable_log;
 pub mod fence;
 pub mod handover;
@@ -135,6 +136,14 @@ pub enum CouncilError {
          the other"
     )]
     Split { epoch: u64 },
+    /// EXPERIMENT: this node applied an entry its council replaced.
+    #[error(
+        "this node is fenced: it applied log entry {}, and its council replaced it with {}, so \
+         its state is no longer the council's; keep a copy of its data directory (it may hold the \
+         only copy of an accepted change), then re-enrol it",
+        .0.ours, .0.theirs
+    )]
+    Diverged(divergence::Divergence),
     /// A voter campaigned to take over leadership, and nobody but the
     /// previous leader led before the deadline (#755).
     #[error("leadership did not move off {previous} within {waited:?}")]

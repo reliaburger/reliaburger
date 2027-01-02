@@ -973,7 +973,8 @@ async fn handle_raft_frame<S: AsyncWrite + Unpin>(
                 return false;
             };
             match append_in_slot(raft, req, slot).await {
-                Some(Ok(resp)) => {
+                Some(Err(divergence)) => return refuse_diverged(stream, fence, divergence).await,
+                Some(Ok(Ok(resp))) => {
                     if counts_as_leader_contact(&resp) {
                         contact.note();
                     }
@@ -986,15 +987,55 @@ async fn handle_raft_frame<S: AsyncWrite + Unpin>(
             Ok(resp) => RaftRpcResponse::Vote(resp),
             Err(_) => return false,
         },
-        RaftRpc::InstallSnapshot(req) => match raft.install_snapshot(req).await {
-            Ok(resp) => RaftRpcResponse::InstallSnapshot(resp),
-            Err(_) => return false,
-        },
+        RaftRpc::InstallSnapshot(req) => {
+            if let Some(divergence) = super::divergence::check_snapshot(raft, &req).await {
+                return refuse_diverged(stream, fence, divergence).await;
+            }
+            match raft.install_snapshot(req).await {
+                Ok(resp) => RaftRpcResponse::InstallSnapshot(resp),
+                Err(_) => return false,
+            }
+        }
         // Answered before the membership check.
         RaftRpc::CouncilVoters => return false,
     };
 
     write_response(stream, response).await
+}
+
+/// EXPERIMENT: this member applied an entry its council replaced. Stop it at
+/// once, write that down, and refuse the message as a fenced node does.
+///
+/// The fence closes before the write, so nothing is served meanwhile. If the
+/// write fails, the fence supervisor tries again, and after a crash the
+/// leader's next append proves the same thing again.
+async fn refuse_diverged<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    fence: &RecoveryFence,
+    divergence: super::divergence::Divergence,
+) -> bool {
+    if fence.diverge(divergence) {
+        crate::diag!(
+            "council: FENCED (diverged): this node applied log entry {}, and the council's \
+             leader now holds {} there or before it; this node no longer votes, serves Raft or \
+             accepts writes",
+            divergence.ours,
+            divergence.theirs
+        );
+        if let Err(error) = fence.persist().await {
+            crate::diag!("council: could not write down that this node diverged: {error}");
+        }
+    }
+    let own = fence.snapshot();
+    write_response(
+        stream,
+        RaftRpcResponse::Fenced {
+            recovery_epoch: own.newest_known_epoch(),
+            recovery_id: own.recovery_id,
+        },
+    )
+    .await;
+    false
 }
 
 /// Answer a [`RaftRpc::CouncilVoters`] question with this node's council.

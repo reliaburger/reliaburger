@@ -13,7 +13,7 @@ use openraft::{ChangeMembers, Raft, RaftNetworkFactory};
 use tokio::sync::watch;
 
 use super::CouncilError;
-use super::fence::{FenceSnapshot, RecoveryFence};
+use super::fence::{FenceSnapshot, FenceState, RecoveryFence};
 use super::handover::{ElectionHold, campaign_round, leader_after_handover};
 #[cfg(test)]
 use super::log_store::MemLogStore;
@@ -337,6 +337,9 @@ impl CouncilNode {
     /// The fence error, when this node is fenced.
     fn fenced_error(&self) -> Option<CouncilError> {
         let snapshot = self.recovery_fence()?.snapshot();
+        if let FenceState::Diverged(divergence) = snapshot.state {
+            return Some(CouncilError::Diverged(divergence));
+        }
         if snapshot.split_with().is_some() {
             return Some(CouncilError::Split {
                 epoch: snapshot.epoch,

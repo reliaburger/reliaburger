@@ -385,7 +385,9 @@ pub fn council_role(
 ) -> CouncilRole {
     use crate::council::fence::FenceState;
     match fence.map(|fence| fence.state) {
-        Some(FenceState::Fenced { .. } | FenceState::Split { .. }) => return CouncilRole::Fenced,
+        Some(FenceState::Fenced { .. } | FenceState::Split { .. } | FenceState::Diverged(_)) => {
+            return CouncilRole::Fenced;
+        }
         Some(FenceState::Probing) => return CouncilRole::Starting,
         _ => {}
     }

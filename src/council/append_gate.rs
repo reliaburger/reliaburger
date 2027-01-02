@@ -40,6 +40,7 @@ use openraft::error::{Infallible, RaftError};
 use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use super::divergence::Divergence;
 use super::types::TypeConfig;
 
 /// How many AppendEntries one follower lets into Raft at once: one being
@@ -120,6 +121,9 @@ impl AppendGate {
 
 /// Hand `request` to `raft` in `slot`, and wait for the answer.
 ///
+/// EXPERIMENT: first compares the request with what this member committed
+/// ([`super::divergence`]); one that contradicts it never reaches Raft.
+///
 /// The request runs on a task of its own that keeps the slot until Raft
 /// answers, so a caller that gives up (the connection's deadline) frees
 /// the slot only when Raft is done with the request, not before.
@@ -127,10 +131,13 @@ pub async fn append_in_slot(
     raft: &Raft<TypeConfig>,
     request: AppendEntriesRequest<TypeConfig>,
     slot: AppendSlot,
-) -> Option<Result<AppendEntriesResponse<u64>, RaftError<u64, Infallible>>> {
+) -> Option<Result<Result<AppendEntriesResponse<u64>, RaftError<u64, Infallible>>, Divergence>> {
     let raft = raft.clone();
     let task = tokio::spawn(async move {
-        let answer = raft.append_entries(request).await;
+        let answer = match super::divergence::check_append(&raft, &request).await {
+            Some(divergence) => Err(divergence),
+            None => Ok(raft.append_entries(request).await),
+        };
         drop(slot);
         answer
     });
