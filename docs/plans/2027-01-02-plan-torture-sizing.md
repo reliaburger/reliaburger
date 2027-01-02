@@ -221,9 +221,33 @@ afterwards. Full and slow disks come from the soak's own functions. History
 lines for each cut and ledger.
 
 **Not covered:** five nodes, cuts aimed at named moments, and the rest of step
-2's checks (I3, I8 to I13). And always: killing a VM keeps what the machine had
-passed to its disk without a flush, so "skip one flush" may not be caught.
-That planted bug then needs a unit test, and the report has to say so.
+2's checks (I3, I8 to I13).
+
+**What a killed VM can and can't show.** This belongs beside the number in the
+report, not at its end:
+
+- **It loses what was only in the machine's memory.** So a program that never
+  asks for a flush loses data, if the cut comes before the system writes it
+  out by itself, some seconds later. The
+  [calibration](../qualification/2026-11-18-power-cut-calibration.md) saw that
+  loss. A "skip one flush" bug can therefore be caught, but only by a cut soon
+  after the write.
+- **It may keep what the machine had handed to its disk with no flush after
+  it.** A real disk can lose that from its own cache. Nobody has measured what
+  happens here: `calibrate.sh --raw` would, and it hasn't run.
+- **It never tears a write or breaks a disk.**
+
+**A cheap way to lose unflushed writes on one node,** described and neither
+built nor tried. Put Bun's data on a network block device served inside the
+same guest by [`nbdkit`](https://libguestfs.org/nbdkit-cache-filter.1.html) with
+its `cache` filter. In its default mode the filter keeps writes to itself and
+passes them on only when the client asks for a flush. The cache is a
+temporary file that a new start doesn't read, so a cut drops everything since
+the last flush. It needs one package and one unit that starts before Bun. That's far less than
+step 4 of the power-cut plan, which does it with `dm-log-writes` and a thin
+pool. The risks to try first: a block device served by the machine that uses it
+can hang when memory is short, and its speed would change the recovery times,
+so those runs wouldn't count for promise 7.
 
 One node and three nodes at once need about 11 GiB of memory, which the Studio
 has.
@@ -294,9 +318,17 @@ calendar is set by the Studio, not by the writing.
 part, then the Linux half of #3416. Cut runs before cutting a promise, since an
 honest "40 failovers" is worth more than a missing row.
 
-## Still to decide
+## Decided
 
-- Ten restores in a row instead of ten nights, for the first report.
-- Whether #3415's feature may join the release gate later. It's off by default
-  until somebody says so.
-- Who builds which.
+2 January 2027, by the reviewing session, for this milestone:
+
+- This session writes them in the order above, each on a branch of its own that
+  says it hasn't run. Its other 1.0 work and 0.4.4 come first when it can build.
+- Trial runs go into the nights. First #3415, and one evening to see whether
+  power cuts can run beside another test.
+- **Histories before counts:** a run that doesn't write the
+  [history format](../design/torture-history.md) counts for nothing in the
+  report.
+- #3411 stays with the Studio's session. #3418 is split as described.
+- Ten restores in a row for the first report, and ten nights for the second.
+- #3415's feature stays out of the release gate for now.
