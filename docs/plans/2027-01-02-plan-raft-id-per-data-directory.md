@@ -1,6 +1,6 @@
 # Plan: a Raft id for each data directory, and noticing members that disagree
 
-Draft, 2 January 2027. For 1.0.0. Code for review by 18 January, format change with the bump on 24 January.
+Approved by reviewr on 2 January 2027, except step 3, which waits for the maintainer's answer. For 1.0.0. Code for review by 18 January, format change with the bump on 24 January.
 
 ## The problem
 
@@ -44,7 +44,7 @@ So a check at the join can't be the whole answer.
 | alive | missing | unknown: never dead, never a reason for a swap |
 | alive | another one | unknown, until the node itself has answered that it holds another id; then dead |
 
-The leader asks with a small request, `Identify`, over the council's own connection, and the node answers with its id. With mTLS the certificate proves which node answered. The leader also asks before it adds a new id as a learner. Without certificates, the answer proves only what the process at that address says; that stops stale or wrong gossip, not an attacker, which is what clusters without certificates get everywhere else too.
+The leader asks with a small request, `Identify`, over the council's own connection, and the node answers with its id. With mTLS the certificate proves which node answered. The question has a time limit, and silence means unknown. A node that is alive in gossip and never answers keeps its seat, so `relish wtf` names it: it holds a seat and doesn't vote. The leader also asks before it adds a new id as a learner. Without certificates, the answer proves only what the process at that address says; that stops stale or wrong gossip, not an attacker, which is what clusters without certificates get everywhere else too.
 
 **What happens when a wiped member returns:** the node confirms its new id, the old seat is dead, the new id becomes a learner, and after the dead window (30 seconds by default) and catching up, one change swaps the seats. By reading, the reconciler does the swap already; the test has to show it.
 
@@ -137,7 +137,7 @@ The survey has the full list with lines.
 
 ## Related: a node that has lost its seat (#3498)
 
-A node that returns with its old disk after losing its seat goes on using old tokens and revocations. That's the other half of the same question: this node has data, but no seat. It can't find out by asking its own copy of the membership: its old disk says that it has a seat, and that's the fault itself. So it doesn't have to decide at all. Fix: a node that hasn't heard from a leader through Raft for a while gets its trust data from the leader that gossip names, over the same authenticated connection that nodes without a seat use, whatever its disk says. Only newer data replaces what it has. I'd build it after points 1 and 2, as a change of its own. It hasn't been reproduced yet; the test comes first.
+A node that returns with its old disk after losing its seat goes on using old tokens and revocations. That's the other half of the same question: this node has data, but no seat. It can't find out by asking its own copy of the membership: its old disk says that it has a seat, and that's the fault itself. So it doesn't have to decide at all. Fix: a node that hasn't heard from a leader through Raft for a while gets its trust data from the leader that gossip names, over the same authenticated connection that nodes without a seat use, whatever its disk says. Only newer data replaces what it has. The leader has to prove that it leads, as it does for nodes without a seat, so wrong gossip can't feed old data to the node. I'd build it after points 1 and 2, as a change of its own. It hasn't been reproduced yet; the test comes first.
 
 ## Order of work
 
