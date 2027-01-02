@@ -22,6 +22,7 @@ use super::api::ApiState;
 /// One job in a batch submission: the full spec travels with the
 /// request, so target nodes need no prior deploy.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BatchJobSubmission {
     pub name: String,
     /// Namespace the job deploys into. Optional on the wire; the submit
@@ -40,6 +41,7 @@ impl BatchJobSubmission {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BatchSubmitRequest {
     pub jobs: Vec<BatchJobSubmission>,
 }

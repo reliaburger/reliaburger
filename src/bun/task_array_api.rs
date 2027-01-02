@@ -39,6 +39,7 @@ const SUMMARY_FAILED_RANGES: usize = 20;
 
 /// `POST /v1/batch/array` body.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskArraySubmitRequest {
     /// Name for the array.
     pub name: String,

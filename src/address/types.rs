@@ -880,6 +880,7 @@ pub enum ReleaseOutcome {
 
 /// `POST /v1/addresses/move`'s body: `relish addresses move`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MoveCommand {
     /// The address.
     pub name: AddressName,

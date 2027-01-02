@@ -239,3 +239,39 @@ async fn upgrade_and_os_rollout_bodies_refuse_a_surplus_key() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn address_perimeter_export_and_batch_bodies_refuse_a_surplus_key() {
+    let job: crate::config::job::JobSpec = toml::from_str("image = \"busybox:1\"\n").unwrap();
+    let batch = json!({ "jobs": [{ "name": "nightly", "spec": job }] });
+    let array = serde_json::to_value(crate::bun::task_array_api::TaskArraySubmitRequest {
+        name: "sweep".into(),
+        namespace: Some("default".into()),
+        template: job,
+        spec: crate::meat::task_array::TaskArraySpec::with_count(2),
+    })
+    .unwrap();
+    let address_move = serde_json::to_value(crate::address::types::MoveCommand {
+        name: "front-door".parse().unwrap(),
+        to: Some("node-2".into()),
+    })
+    .unwrap();
+    check(
+        "strict-others",
+        vec![
+            case("/v1/addresses/move", address_move),
+            case(
+                "/v1/perimeter/admit",
+                json!({ "address": "192.0.2.7", "minutes": 5 }),
+            ),
+            case(
+                "/v1/logs/export",
+                json!({ "destination": "s3://bucket/logs" }),
+            ),
+            case("/v1/batch", batch.clone()),
+            nested("/v1/batch", batch, "/jobs/0"),
+            case("/v1/batch/array", array),
+        ],
+    )
+    .await;
+}

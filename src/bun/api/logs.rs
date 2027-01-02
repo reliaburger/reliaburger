@@ -1397,6 +1397,7 @@ pub(super) async fn logs_sql_handler(
 
 /// `POST /v1/logs/export` request body.
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct LogsExportRequest {
     /// Where the Parquet files go — a path on the agent host, `file://`,
     /// `s3://` or `gs://`. Resolved agent-side, with the agent's credentials.

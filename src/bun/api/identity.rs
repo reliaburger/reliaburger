@@ -1436,6 +1436,7 @@ pub(super) async fn perimeter_admit_handler(
         return response;
     }
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct AdmitRequest {
         address: std::net::IpAddr,
         minutes: u64,
