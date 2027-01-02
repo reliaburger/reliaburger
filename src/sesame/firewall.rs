@@ -1046,6 +1046,32 @@ mod tests {
         );
     }
 
+    /// Reproduces a gap: two namespaces whose names hash to one number are
+    /// one namespace to the firewall. Nothing refuses the second today.
+    #[test]
+    fn two_namespaces_with_one_number_share_a_firewall_set() {
+        let workload = |last: u8, namespace: &str| LocalWorkload {
+            address: Ipv4Addr::new(10, 88, 0, last),
+            namespace: namespace.into(),
+            name: "web".into(),
+            app_id: workload_app_id(namespace, "web"),
+        };
+        let plan = isolation_plan(
+            &[
+                workload(2, "team-44124"),
+                workload(3, "team-87375"),
+                workload(4, "team-1"),
+            ],
+            &[],
+        );
+        let shared = &plan.namespaces[&crate::onion::vip::name_to_id("team-44124")];
+        assert_eq!(
+            shared.iter().copied().collect::<Vec<_>>(),
+            [Ipv4Addr::new(10, 88, 0, 2), Ipv4Addr::new(10, 88, 0, 3)]
+        );
+        assert_eq!(plan.namespaces.len(), 2);
+    }
+
     /// #2601: a host app is published at 127.0.0.1 on its own port, and a
     /// single-node cluster's catalogue names the node at 127.0.0.1 too.
     /// Every network namespace has its own 127.0.0.1, and the connect hook

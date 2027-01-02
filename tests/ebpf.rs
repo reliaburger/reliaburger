@@ -1944,6 +1944,54 @@ async fn namespace_isolation_denies_cross_namespace_by_default() {
     ebpf.detach().unwrap();
 }
 
+/// Reproduces a gap: `team-44124` and `team-87375` hash to one number, so the
+/// kernel takes a caller in one for a neighbour of the service in the other.
+/// No `allow_from` is declared anywhere.
+#[tokio::test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn a_namespace_reaches_another_whose_name_hashes_to_the_same_number() {
+    use reliaburger::onion::ebpf::maps::BpfServiceMap;
+    use reliaburger::onion::vip::name_to_id;
+    use reliaburger::sesame::firewall;
+
+    let mut ebpf = load_ebpf();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let id = ServiceId::new("team-44124", "db");
+    let mut map = ServiceMap::new();
+    map.register(&id, port, None).unwrap();
+    map.add_backend(
+        &id,
+        BackendInstance {
+            instance_id: "db-0".to_string(),
+            node_ip: Ipv4Addr::LOCALHOST,
+            host_port: port,
+            healthy: true,
+            local: false,
+        },
+    )
+    .unwrap();
+    let entry = map.resolve(&id).unwrap().clone();
+    BpfServiceMap::new()
+        .update_backends_bpf(&mut ebpf, entry.vip, entry.port, &entry)
+        .expect("write backend entry");
+
+    let probe = ProbeCgroup::new("isolation-clash");
+    let vip = SocketAddr::new(entry.vip.0.into(), entry.port);
+    let mut from = |namespace: &str| {
+        firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, probe.id, name_to_id(namespace))
+            .expect("write cgroup-namespace entry");
+        probe.connect(vip)
+    };
+    let stranger = from("team-1");
+    let clashing = from("team-87375");
+    firewall::delete_cgroup_firewall_state(&mut ebpf.bpf, probe.id).ok();
+    ebpf.detach().unwrap();
+
+    assert!(denied(&stranger), "another namespace: {stranger:?}");
+    assert!(clashing.is_ok(), "the clashing namespace: {clashing:?}");
+}
+
 /// #2570: a service with no backend refuses its own namespace's callers
 /// with `ECONNREFUSED`, but another namespace's caller is still denied with
 /// `EPERM`, before the backend count is looked at, so the refusal can't tell
