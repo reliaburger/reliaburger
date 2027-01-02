@@ -12,16 +12,20 @@ which were measured on a busy host.
 >   15.3 s** (p95 7.3 s, down from 20.3 s).
 > - **k3s is much faster: 0.53 s.** Its verdict [proves
 >   less](#through-the-service), but by any of our measures it's ahead.
-> - **Reliaburger lost no request in 700 edits.** k3s with its default settings
->   lost some in 193 of 200. With one extra setting, a `preStop` wait, it lost
->   none in 100. Reliaburger needs no setting for it.
+> - **Reliaburger lost no request in 700 edits**, 250 of them on the older
+>   version. k3s with its default settings lost some in 193 of 200. With one
+>   extra setting, a `preStop` wait, it lost none in 100 edits on three nodes.
+>   Reliaburger needs no setting for it.
 > - At 1,000 nodes, one app was running everywhere in 8.8 and 9.2 s. The three
 >   other versions took 9.6 to 10.9 s. That's a small gain at most, and it has
 >   [a cost](#a-thousand-nodes).
 > - The [target](#the-target) of 1 s isn't met. It moves to a later release.
 
-**The commit measured is `9b481a14f`, not 0.4.3's release commit.** What was
-merged after it isn't in these numbers.
+**Neither commit is a release.** "Before" is `c3cbffd80`, an early commit on the
+way to 0.4.3, before the changes measured here. It's not 0.4.2: 87 commits
+separate the two, so these numbers don't compare 0.4.3 with 0.4.2. "After" is
+`9b481a14f`, not 0.4.3's release commit, and what was merged after it isn't in
+them either.
 
 ## The loop
 
@@ -61,8 +65,10 @@ edit. Median seconds from the edit:
 | k3s, default settings | 1.68 (1.77) | 1.67 | 193 of 200 |
 | k3s, with a 5 s `preStop` wait | 1.53 (1.58) | not measured | 0 of 100 |
 
-With its defaults k3s left 2,516 of 19,508 requests unanswered (13%): 1,889 of
-14,638 on three nodes and 627 of 4,870 on one. Kubernetes stops the old pod and
+Reliaburger answered all 620,842 requests in its 700 edits. With its defaults
+k3s left 2,516 of 16,992 unanswered (15%): 1,889 of 12,749 on three nodes and
+627 of 4,243 on one. (Ours got more requests mainly because its edits took
+longer.) Kubernetes stops the old pod and
 updates the routes at the same time, so for a moment requests go to a pod that's
 gone. The usual cure is a `preStop` hook that keeps the old pod up a little
 longer. We repeated the three-node row with `sleep 5` there, and all 35,975
@@ -73,7 +79,9 @@ app with one replica. A real app with more replicas would lose a smaller share.
 ### Where the time goes now
 
 Three nodes, median seconds and the share of all the time, for the stages that
-took 5% or more in either version:
+took 5% or more in either version. The share is of all the time over all 100
+edits, so a stage that's slow only now and then has a bigger share than its
+median suggests:
 
 | Stage | Before | `9b481a14f` |
 |---|---|---|
@@ -87,8 +95,8 @@ took 5% or more in either version:
 | `apply --wait` asks again | 0.46 (3%) | 0.52 (8%) |
 
 The longest wait used to be the node's report, every 5 s. Now it's the node's
-question for new placements, every 2 s: a median of 2.65 s an edit, at most,
-because one stage shares it with the leader's tick. After that comes the old
+question for new placements, every 2 s: up to 2.65 s of a median edit. Part of
+that is the leader's tick, which we can't separate. After that comes the old
 instance's end, 2.10 s.
 
 ### A slow build
@@ -116,10 +124,10 @@ containers) and a council of three. Two runs a version:
 | Council ticks more than 100 ms late | 0, 0 | 0, 0 | 0, 0 | 1, 2 |
 | The latest tick (ms) | 3, 3 | 3, 3 | 3, 13 | 200, 704 |
 
-Nothing got slower, which is what
+No deploy or recovery time got longer, which is what
 [#3374](https://github.com/reliaburger/reliaburger/issues/3374) asks. With two
-runs a version, don't read more than that into the first row. The early wake
-makes the leader plan more often while nodes are still reporting, so more plans
+runs a version, don't read more than that into the first row. But the early wake
+has a cost. It makes the leader plan more often while nodes are still reporting, so more plans
 are refused and made again, and a few ticks came late. No report was refused in
 any run.
 
@@ -151,7 +159,8 @@ question, the old instance's 2.1 s, and the client's 1 s.
 - **Order.** The versions took turns, so a slow hour couldn't hit only one.
 - **Settings.** Ours: what `relish setup --ssh` writes, with other ports and
   workload faults allowed (none was injected). k3s: its defaults, except in the
-  `preStop` row.
+  `preStop` row. That row's files name no commit: it ran from a copy of the
+  script at `9b481a14f` with one change, the `preStop` line.
 - **Not measured.** The process runtime on a quiet host; k3s with a build; what
   share of an agent's session is spent waiting
   ([#3379](https://github.com/reliaburger/reliaburger/issues/3379)).
