@@ -1310,11 +1310,13 @@ async fn slow_gossip_restart_never_acknowledges_on_the_old_epoch() {
 
 /// PROBE, written to fail while the bug it describes is real. It is left out
 /// of `make test-cluster` by name, and `make test-wiped-voter-probes` runs it
-/// with the two probes below. Its two-minute watch of the returning leader
-/// is longer than nextest allows one test, so to see all of it:
+/// with the tests below. It watches the returning leader for thirty
+/// seconds; for the two-minute watch, which is longer than nextest allows
+/// one test:
 ///
 /// ```text
-/// RELIABURGER_CLUSTER_TESTS=1 cargo test --test council_disaster_recovery -- --ignored \
+/// RELIABURGER_CLUSTER_TESTS=1 RELIABURGER_PROBE_LONG_WATCH=1 \
+///     cargo test --test council_disaster_recovery -- --ignored \
 ///     --exact a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accepted_change --nocapture
 /// ```
 ///
@@ -1507,8 +1509,8 @@ async fn a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accept
 
     // 7. L comes back with the change still in its log. What does the
     //    cluster make of it: does L give the change up, do the nodes stay
-    //    split, or does something stop? Reported every ten seconds for two
-    //    minutes, not asserted: step 6 is the claim.
+    //    split, or does something stop? Reported every ten seconds, not
+    //    asserted: step 6 is the claim.
     let l = FenceNode::start(&ports, l_slot, vec![ports.gossip(d_slot)]).await;
     let describe = |label: &str, node: &FenceNode, accepted: Option<String>| {
         let metrics = node.council.metrics().borrow().clone();
@@ -1532,7 +1534,16 @@ async fn a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accept
         id(w_slot),
         id(d_slot)
     );
-    for seconds in [10, 20, 30, 60, 90, 120] {
+    // Thirty seconds by default, so the test ends inside the two minutes
+    // nextest allows it; RELIABURGER_PROBE_LONG_WATCH=1 watches for two
+    // minutes, which needs `cargo test`.
+    let long_watch = std::env::var_os("RELIABURGER_PROBE_LONG_WATCH").is_some();
+    let samples: &[u64] = if long_watch {
+        &[10, 20, 30, 60, 90, 120]
+    } else {
+        &[10, 20, 30]
+    };
+    for &seconds in samples {
         let waited = if seconds <= 30 { 10 } else { 30 };
         tokio::time::sleep(Duration::from_secs(waited)).await;
         eprintln!(
@@ -1553,7 +1564,7 @@ async fn a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accept
         ));
     }
     eprintln!(
-        "probe: a write two minutes after L came back committed: {} (through node index \
+        "probe: a write after that watch committed: {} (through node index \
          {healed_write:?} of [D, W, L]); {}",
         healed_write.is_some(),
         has_late_write.join("; ")
