@@ -12066,7 +12066,10 @@ can override them:
 - **Workload faults only.** No `node-drain`, `node-kill`, `node-pressure`
   or council partition, no `--include-leader` or `--override-safety`, and
   no clear of a node fault. Each refusal names the kind of token, not the
-  role, so a future role can't open them by accident.
+  role, so a future role can't open them by accident. The last one is
+  decided by the node that holds the fault, from the fault: the first
+  version read the request's `?node=` instead, and refused an agent every
+  clear by id ([chapter 8](08-breaking-things-on-purpose.md) has the story).
 - **The node's own opt-in.** A new operation,
   `inject_agent_workload_faults`, in `[testing] allowed_operations`, on top
   of `inject_workload_faults`. A team that lets people run chaos hasn't
