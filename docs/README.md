@@ -1896,8 +1896,7 @@ The bun agent exposes a local HTTP API on port 9117:
 | `POST` | `/v1/rollouts/failed` | Internal system-only report, to the leader, that a node's rollout of an app failed; the leader marks the spec `RolloutFailed` |
 | `POST` | `/v1/deploys/operations/{id}/cancel` | Request node-local cooperative deploy cancellation (Deployer, all target scopes) |
 | `POST` | `/v1/apply` | Deploy workloads (TOML body) |
-| `GET` | `/v1/deploys/active` | Live accepted deploy operations, phases and current targets |
-| `GET` | `/v1/deploys/operations` | Live operations plus the newest 50 terminal outcomes |
+| `GET` | `/v1/deploys/operations` | Live accepted deploy operations with their phases and current targets (`active_deploys`), plus the newest 50 terminal outcomes (`history`) |
 | `GET` | `/v1/deploys/history/{app}` | Per-app version/spec history from every node, the newest 50 per node |
 | `GET` | `/v1/status` | List all instances |
 | `GET` | `/v1/status/{app}/{namespace}` | Status for a specific app |
@@ -1911,7 +1910,6 @@ The bun agent exposes a local HTTP API on port 9117:
 | `GET` | `/v1/cluster/council` | Council (Raft) status |
 | `POST` | `/v1/cluster/join` | Join with a single-use token, node ID, CSR and format compatibility |
 | `POST` | `/v1/cluster/renew` | Renew the authenticated TLS node’s CSR on the leader; requires the service token, current peer certificate and format compatibility |
-| `GET` | `/v1/chaos/status` | Show the replicated node-experiment reservation, if any |
 | `GET` | `/v1/audit` | Read the node's durable audit log (`since`, `until`, `action`, `principal`, `namespace`, `limit`; `cluster=true` merges every node). Unscoped Admin with cluster-wide `admin`, never the service principal |
 
 The CLI uses this API internally. You can also call it directly:
@@ -1923,7 +1921,7 @@ curl -H "Authorization: Bearer $RELIABURGER_TOKEN" \
 curl -H "Authorization: Bearer $RELIABURGER_TOKEN" \
   http://127.0.0.1:9117/v1/capabilities
 curl -H "Authorization: Bearer $RELIABURGER_TOKEN" \
-  http://127.0.0.1:9117/v1/deploys/active
+  http://127.0.0.1:9117/v1/deploys/operations
 ```
 
 Phase 15's command runner and ordinary 39-case catalogue are implemented. Its

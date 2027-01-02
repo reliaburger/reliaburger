@@ -200,7 +200,7 @@ And here's the lesson that pays for the whole exercise. The moment the wired pat
 
 No unit test ever caught it because unit tests pass polite little timestamps like `1000`, and nothing exercised the open-ended default until a real endpoint served a real store. "Library-only" doesn't just mean features you can't use — it means bugs that haven't been allowed to happen yet.
 
-The same "polite little inputs" blind spot hid a nastier one. Those cluster-metric queries build their SQL with `format!`, dropping the caller's metric name straight into `WHERE metric_name = '{name}'`. The name arrives from `/v1/metrics/rollup?name=…` — attacker-controlled — so `x' OR '1'='1` turns a scoped lookup into a full-table scan across every tenant's metrics, and worse constructions are possible. The fix is the boring one: the same `escape_sql_literal` that doubles quotes for the per-node store now guards the rollup queries too. The lesson is that a query engine you drive with string concatenation is a SQL-injection surface whether the strings come from a user form or a metrics label — parameterise or escape every interpolated value, not just the ones that look dangerous.
+The same "polite little inputs" blind spot hid a nastier one. Those cluster-metric queries build their SQL with `format!`, dropping the caller's metric name straight into `WHERE metric_name = '{name}'`. The name arrived from `/v1/metrics/rollup?name=…` — attacker-controlled — so `x' OR '1'='1` turns a scoped lookup into a full-table scan across every tenant's metrics, and worse constructions are possible. The fix is the boring one: the same `escape_sql_literal` that doubles quotes for the per-node store now guards the rollup queries too. The lesson is that a query engine you drive with string concatenation is a SQL-injection surface whether the strings come from a user form or a metrics label — parameterise or escape every interpolated value, not just the ones that look dangerous.
 
 ### Capacity, honestly
 
@@ -317,11 +317,12 @@ You might wonder why `merge_cluster_results` uses `BTreeMap` instead of `HashMap
 
 These endpoints expose the aggregation:
 
-- `GET /v1/metrics/rollup` -- this aggregator's own summed view of its rollups.
 - `GET /v1/metrics/rollup/owned` -- internal fan-out endpoint returning per-worker contributions.
 - `GET /v1/metrics/rollup/reporters` -- internal fan-out endpoint naming the newest window this aggregator holds from each node.
 - `GET /v1/metrics/cluster` -- cluster-wide query. Fans out to council aggregators, deduplicates ownership, then sums.
 - `GET /v1/metrics/app/{app}/{namespace}` -- single-app query. Queries local metrics filtered by app labels.
+
+There used to be a fifth, `GET /v1/metrics/rollup`: one aggregator's own summed view. It was the first draft's fan-out endpoint. Once a member had to say which worker each row came from, `/owned` replaced it, and nothing called it again. We removed it before 1.0, along with `/v1/metrics/summary`, which listed the same names as `/v1/metrics/keys` ([#3434](https://github.com/reliaburger/reliaburger/issues/3434)). A route nobody uses still has to be kept working once the API is frozen, so the cheapest time to delete one is before.
 
 The cluster endpoint returns a `MetricsQueryResult` with both data and warnings:
 

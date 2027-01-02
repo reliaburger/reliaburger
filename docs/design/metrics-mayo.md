@@ -31,7 +31,7 @@ A note on this document: the storage engine is **Parquet + DataFusion SQL**, not
 | Component | Relationship |
 |-----------|-------------|
 | **Bun** (node agent) | Host process. Bun's collection loop samples node and per-process metrics (via the `sysinfo` crate) into the local Mayo store, drives the periodic flush to Parquet, runs the alert evaluation loop, and drives retention/disk-pressure pruning. |
-| **Council** (Raft consensus group) | Each worker node pushes a 1-minute `NodeRollup` to the Raft leader over the reporting transport (the council-parent tree is planned, #364). The leader stores rollups in a separate rollup store, served at `/v1/metrics/rollup` and `/v1/metrics/cluster`. **Cross-council query fan-out and merge is implemented**: `/v1/metrics/cluster` fans out across council voters and sums their rollups, and `/v1/metrics/app` fans out to the nodes running the app (see §5.5). |
+| **Council** (Raft consensus group) | Each worker node pushes a 1-minute `NodeRollup` to the Raft leader over the reporting transport (the council-parent tree is planned, #364). The leader stores rollups in a separate rollup store, served at `/v1/metrics/cluster`. **Cross-council query fan-out and merge is implemented**: `/v1/metrics/cluster` fans out across council voters and sums their rollups, and `/v1/metrics/app` fans out to the nodes running the app (see §5.5). |
 | **Brioche** (web UI) | Queries Mayo over the internal HTTP API (`/v1/metrics*`) for dashboard rendering. |
 | **Relish** (CLI) | `relish` queries the per-app metrics endpoint over HTTP. |
 | **Mustard** (gossip) | Provides cluster membership and node identity, used (with Raft metrics) to find the leader a node reports rollups to. |
@@ -89,7 +89,7 @@ Inserts land in an in-memory buffer. Bun flushes it every ten minutes, or at the
 
 #### 3.1.1 Streamed queries
 
-Every read path streams (#377): `/v1/metrics` by name or `*`, `/v1/metrics/app/…`, SQL over metrics (`query_sql`, `query_sql_since`), the alert evaluator (`gather_latest_values`), the rollup generator, `relish top`, the council's rollup store (every `/v1/metrics/rollup`, `/v1/metrics/cluster` and autoscaler query, plus `hydrate_seen_windows` at startup), on the local and the object-store backend alike. None of them loads files up front.
+Every read path streams (#377): `/v1/metrics` by name or `*`, `/v1/metrics/app/…`, SQL over metrics (`query_sql`, `query_sql_since`), the alert evaluator (`gather_latest_values`), the rollup generator, `relish top`, the council's rollup store (every `/v1/metrics/rollup/owned`, `/v1/metrics/cluster` and autoscaler query, plus `hydrate_seen_windows` at startup), on the local and the object-store backend alike. None of them loads files up front.
 
 - **The table.** `src/mayo/scan.rs` defines `ParquetTable`, a DataFusion `TableProvider` over a list of sources (local paths, or bucket keys with their sizes) and the buffer. Building a session only lists file names. When a query runs, its single partition reads one source at a time, in listing order, then the buffer, so at most one file's decoded batches are held by the scan at once.
 - **Pushdown.** The table accepts every filter as `Inexact`. From the filters DataFusion pushes, `ScanBounds` derives an inclusive `timestamp` range and a set of `metric_name`s: `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `AND`, and `OR` (as the hull of its sides). Anything else gives no bound. A row group whose footer statistics (min/max of `timestamp` and `metric_name`) can't overlap the bounds isn't decoded; a file with no admitted row group isn't read past its footer. DataFusion still applies the real filter on top, so pruning only has to be safe, never complete. `query_sql_since`'s `since` is one more lower bound.
@@ -107,9 +107,9 @@ Every read a caller drives has a row cap, a deadline and, where it lists names, 
 |---|---|
 | `/v1/metrics?name=X` (`MayoStore::query`) | newest `ALL_QUERY_ROW_LIMIT` (10,000) rows, oldest first |
 | `/v1/metrics?name=*`, `/v1/metrics?app=…`, `/v1/metrics/app/…` | 10,000 rows (`ALL_QUERY_ROW_LIMIT`, `APP_QUERY_ROW_LIMIT`); the per-app one defaults to the last 15 minutes |
-| `/v1/metrics/summary`, `/v1/metrics/keys` | names with a sample in the last `METRIC_NAMES_WINDOW_SECS` (one hour) |
-| `/v1/metrics/rollup?name=X` (`RollupStore::query_cluster_metric`) | newest 10,000 sums, oldest first |
-| `/v1/metrics/rollup` (no name) | 10,000 rows |
+| `/v1/metrics/keys` | names with a sample in the last `METRIC_NAMES_WINDOW_SECS` (one hour) |
+| `RollupStore::query_cluster_metric` (no route serves it since #3434) | newest 10,000 sums, oldest first |
+| `RollupStore::query_all` (no route serves it since #3434) | 10,000 rows |
 | every query above, plus `query_sql`, the rollup and autoscaler aggregates | `QUERY_DEADLINE` (8 s), under the fan-out's 10 s wait |
 
 Every read runs on a snapshot (#2449). `MayoStore::snapshot()` and `RollupStore::snapshot()` list the files and copy the unflushed buffer under the store's read guard, and the query methods live on the returned `MetricsSnapshot` and `RollupSnapshot`. Callers take the snapshot in one statement, so the guard is dropped before the query runs: tokio's `RwLock` is fair, and a guard held through a slow query stalls the collector's (or the aggregator's) write and every read queued behind it. The API handlers, the rollup worker and the alert check all query this way. On the council side the rollup store's write lock is taken only briefly: the report aggregator queues each `NodeRollup` for a separate ingest task (a bounded queue of 1,024; a full queue drops and counts), so its report loop never waits on the lock, and the flush task uses `rollup_store::flush_off_lock`, which freezes the buffer into a pending batch under the lock, writes the Parquet file without it, and drops the batch under the lock once written. Queries read a pending batch from memory, never its file, until then (#2443). The autoscaler (`src/cluster/orchestrate.rs`) takes one rollup snapshot per tick and runs one aggregate query per metric series its apps use, over the longest evaluation window, each app reading only the minutes inside its own (#2530); `relish top`'s local rows query a metrics snapshot too.
@@ -129,7 +129,7 @@ Retention is a single `retention_days` value (default **7**). Two paths prune Pa
 
 ### 3.3 Rollup Push to Council Members
 
-**What ships:** each worker node runs a rollup worker (`src/mayo/rollup_worker.rs`) that, every `rollup_interval_secs` (default 60), generates a `NodeRollup` -- 1-minute (min, max, sum, count) aggregates of the local metrics -- and sends it to the Raft leader over the reporting transport (postcard-framed messages, `ReportingMessage::MetricsRollup`, not gRPC). The leader stores received rollups in a separate rollup store, exposed at `/v1/metrics/rollup` (this member's own data) and `/v1/metrics/cluster`.
+**What ships:** each worker node runs a rollup worker (`src/mayo/rollup_worker.rs`) that, every `rollup_interval_secs` (default 60), generates a `NodeRollup` -- 1-minute (min, max, sum, count) aggregates of the local metrics -- and sends it to the Raft leader over the reporting transport (postcard-framed messages, `ReportingMessage::MetricsRollup`, not gRPC). The leader stores received rollups in a separate rollup store, exposed at `/v1/metrics/cluster` (each member's own data at `/v1/metrics/rollup/owned`, which the fan-out reads).
 
 Queries over these rollups, and over an app's samples on every node running it, fan out and merge; §5.5 says how.
 
@@ -347,7 +347,7 @@ Every `rollup_interval_secs` (default 60) the rollup worker (`src/mayo/rollup_wo
 
 **Large rollups are split (#2426).** The reporting transport refuses frames over 1 MiB, and an entry is about 149 bytes, so a minute of more than about 7,000 series used to fail every send and silently drop the node from cluster queries. `split_to_fit` (`src/mayo/rollup_worker.rs`) cuts a minute into `NodeRollup` parts, numbered by `part` from 0, that each fit; the split depends only on the (sorted) entries, so a re-sent minute is cut the same way. A part refused as too large (one entry over the limit) doesn't start a backfill, which couldn't succeed either: the worker counts it in the node metric `mayo_rollups_refused_total` and sends the minute's other parts. After a restart the council seeds its dedup from the Parquet files, which don't record parts, so any part of a flushed minute counts as already ingested.
 
-The council member stores received rollups in a rollup store and serves them at `/v1/metrics/rollup` and `/v1/metrics/cluster`. The per-query "data unavailable" gap annotation for a reassignment from earlier drafts is **planned -- not yet implemented**: `QueryWarning::DataUnavailable` is emitted today only when two aggregators return conflicting values for the same node and minute (§5.5).
+The council member stores received rollups in a rollup store and serves them at `/v1/metrics/rollup/owned` (to other members) and `/v1/metrics/cluster`. The per-query "data unavailable" gap annotation for a reassignment from earlier drafts is **planned -- not yet implemented**: `QueryWarning::DataUnavailable` is emitted today only when two aggregators return conflicting values for the same node and minute (§5.5).
 
 ### 5.5 Query Fan-Out
 

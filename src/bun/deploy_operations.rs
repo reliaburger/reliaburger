@@ -137,12 +137,6 @@ pub struct DeployOperationSnapshot {
     pub history: Vec<DeployOperation>,
 }
 
-/// Backwards-compatible payload for `/v1/deploys/active`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActiveDeployOperations {
-    pub active_deploys: Vec<DeployOperation>,
-}
-
 /// Refusal to create another active operation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StartDeployOperationError {

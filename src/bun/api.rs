@@ -106,7 +106,7 @@ use ca::{
     signing_key_rotate_handler,
 };
 use deploys::{
-    cluster_deploy_history, deploy_cancel_handler, deploys_active_handler, deploys_history_handler,
+    cluster_deploy_history, deploy_cancel_handler, deploys_history_handler,
     deploys_operations_handler, rollback_handler,
 };
 use discovery::{resolve_all_handler, resolve_handler, routes_handler};
@@ -119,8 +119,8 @@ use exec_session::ws_exec_handler;
 use export::cluster_export_handler;
 pub use faults::ClusterFaultList;
 use faults::{
-    chaos_status_handler, fault_attempts_handler, fault_clear_all_handler, fault_clear_handler,
-    fault_inject_handler, fault_list_handler, node_fault_fence_handler, node_fault_reserve_handler,
+    fault_attempts_handler, fault_clear_all_handler, fault_clear_handler, fault_inject_handler,
+    fault_list_handler, node_fault_fence_handler, node_fault_reserve_handler,
     spawn_node_fault_reaper,
 };
 pub use gitops::GitOpsLocalCheck;
@@ -150,8 +150,7 @@ use logs::{
 use metrics::{
     alerts_handler, app_metric_rows, metrics_app_chart_handler, metrics_app_handler,
     metrics_cluster_handler, metrics_keys_handler, metrics_owned_rollup_handler,
-    metrics_query_handler, metrics_rollup_handler, metrics_rollup_reporters_handler,
-    metrics_summary_handler,
+    metrics_query_handler, metrics_rollup_reporters_handler,
 };
 use moves::{
     move_cancel_handler, move_report_handler, move_request_handler, move_resolve_handler,
@@ -1021,7 +1020,6 @@ pub fn router_with_upgrade(
         .route("/v1/cluster/elect", post(cluster_elect_handler))
         .route("/v1/chaos/reserve", post(node_fault_reserve_handler))
         .route("/v1/chaos/fence", post(node_fault_fence_handler))
-        .route("/v1/chaos/status", get(chaos_status_handler))
         .route(
             "/v1/snapshots/{namespace}/{app}",
             get(snapshot_list_handler).post(snapshot_create_handler),
@@ -1049,9 +1047,7 @@ pub fn router_with_upgrade(
         .route("/v1/resolve/{name}", get(resolve_handler))
         .route("/v1/routes", get(routes_handler))
         .route("/v1/metrics", get(metrics_query_handler))
-        .route("/v1/metrics/summary", get(metrics_summary_handler))
         .route("/v1/metrics/keys", get(metrics_keys_handler))
-        .route("/v1/metrics/rollup", get(metrics_rollup_handler))
         .route(
             "/v1/metrics/rollup/owned",
             get(metrics_owned_rollup_handler),
@@ -1074,7 +1070,6 @@ pub fn router_with_upgrade(
         .route("/v1/logs/export", post(logs_export_handler))
         .route("/v1/logs/archive", get(logs_archive_handler))
         .route("/v1/logs/archive/{name}", get(logs_archive_file_handler))
-        .route("/v1/deploys/active", get(deploys_active_handler))
         .route("/v1/deploys/operations", get(deploys_operations_handler))
         .route(
             "/v1/deploys/operations/{id}/cancel",

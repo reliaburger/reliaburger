@@ -854,8 +854,8 @@ stream used to be the only place an in-flight deploy existed. Close your termina
 and the evidence vanished. Now the agent registers a `DeployOperation` before it
 spawns the worker. The first standalone SSE item is `Accepted { operation_id }`;
 the worker advances the shared record through app, job and route-rebuild phases,
-including its current target. `GET /v1/deploys/active` reads those records and
-`GET /v1/deploys/operations` adds the newest fifty terminal results.
+including its current target. `GET /v1/deploys/operations` reads those records
+as `active_deploys`, and adds the newest fifty terminal results as `history`.
 
 The forwarding task keeps consuming worker events even after the client drops.
 `Complete` records `completed`, `Error` records `failed`, and a channel which

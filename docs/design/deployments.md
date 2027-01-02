@@ -49,7 +49,7 @@ This subsystem is cross-cutting. It doesn't live in a single component; it coord
 > We expose each node's real work through a separate `DeployOperation`: a
 > stable ID, target set, current phase/target, timestamps and explicit terminal
 > outcome. It is node-local and bounded to fifty terminal records.
-> `/v1/deploys/active` and `/v1/deploys/operations` serve it. Each node also
+> `/v1/deploys/operations` serves it. Each node also
 > keeps its last fifty `DeployHistoryEntry` records per app. Claims later in
 > this document about every transition living in Raft describe the intended
 > converged design, not current production behaviour.

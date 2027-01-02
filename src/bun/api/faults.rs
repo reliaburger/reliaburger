@@ -3,23 +3,6 @@
 
 use super::*;
 
-/// Show the locally replicated node-experiment reservation, if any.
-pub(super) async fn chaos_status_handler(State(state): State<ApiState>) -> Response {
-    let reservation = match &state.council {
-        Some(council) => council.desired_state().await.node_fault_reservations.active,
-        None => None,
-    };
-    Json(serde_json::json!({
-        "node_fault_reservation": reservation.map(|grant| serde_json::json!({
-            "sequence": grant.sequence,
-            "target_node": grant.request.target_node,
-            "fault_type": grant.request.fault_type,
-            "cleanup_after_unix_ms": grant.cleanup_after_unix_ms,
-        })),
-    }))
-    .into_response()
-}
-
 /// Why the appliance console may not send a fault: the only one it may
 /// send is a kill of one named instance on its own node, with no safety
 /// rail overridden (#2151).

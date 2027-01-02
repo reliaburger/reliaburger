@@ -113,50 +113,6 @@ pub(super) async fn metrics_query_handler(
     }
 }
 
-/// `GET /v1/metrics/summary` — the metric names reported in the last hour
-/// (`METRIC_NAMES_WINDOW_SECS`).
-pub(super) async fn metrics_summary_handler(
-    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
-    State(state): State<ApiState>,
-) -> Response {
-    if let Err(resp) = crate::sesame::auth::require_unscoped(auth.as_deref()) {
-        return resp;
-    }
-    if let Err(resp) = enforce_cluster_permission(
-        &state,
-        auth.as_deref(),
-        crate::config::PermissionAction::Metrics,
-    )
-    .await
-    {
-        return resp;
-    }
-    let Some(mayo) = &state.mayo else {
-        return Json(serde_json::json!([])).into_response();
-    };
-
-    // One statement: the read guard is dropped before any query runs
-    // (#2449).
-    let store = match mayo.read().await.snapshot().await {
-        Ok(snapshot) => snapshot,
-        Err(error) => return metrics_store_error(error),
-    };
-    match store
-        .metric_names_since(
-            crate::mayo::types::Sample::now(0.0)
-                .timestamp
-                .saturating_sub(crate::mayo::store::METRIC_NAMES_WINDOW_SECS),
-        )
-        .await
-    {
-        Ok(names) => {
-            // Return the list of known metrics (full summary requires more complex SQL)
-            Json(serde_json::json!({"metrics": names})).into_response()
-        }
-        Err(e) => metrics_store_error(e),
-    }
-}
-
 /// `GET /v1/alerts` — list all alert statuses.
 ///
 /// Alerts are rules evaluated over the whole metric store, so a principal
@@ -224,65 +180,6 @@ pub(super) async fn metrics_keys_handler(
         .await
     {
         Ok(names) => Json(serde_json::json!({"keys": names})).into_response(),
-        Err(e) => metrics_store_error(e),
-    }
-}
-
-/// `GET /v1/metrics/rollup?name=X&start=S&end=E` — query local rollup store.
-///
-/// Internal endpoint used by cluster-wide query fan-out. Each council
-/// member evaluates this against its own rollup data.
-pub(super) async fn metrics_rollup_handler(
-    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
-    State(state): State<ApiState>,
-    Query(params): Query<MetricsQueryParams>,
-) -> Response {
-    if let Err(resp) = crate::sesame::auth::require_unscoped(auth.as_deref()) {
-        return resp;
-    }
-    if let Err(resp) = enforce_cluster_permission(
-        &state,
-        auth.as_deref(),
-        crate::config::PermissionAction::Metrics,
-    )
-    .await
-    {
-        return resp;
-    }
-    let Some(rollup_store) = &state.rollup_store else {
-        return Json(Vec::<MetricsQueryRow>::new()).into_response();
-    };
-
-    // One statement: the read guard is dropped before any query runs
-    // (#2449).
-    let store = match rollup_store.read().await.snapshot().await {
-        Ok(snapshot) => snapshot,
-        Err(error) => return metrics_store_error(error),
-    };
-    let start = params.start.unwrap_or(0);
-    // Clamped below u64::MAX: DataFusion 45's interval analysis
-    // overflows (debug-build panic) computing the cardinality of a
-    // full-domain unsigned range like `timestamp <= u64::MAX`.
-    let end = params.end.unwrap_or(i64::MAX as u64).min(i64::MAX as u64);
-
-    let result = match &params.name {
-        Some(name) => store.query_cluster_metric(name, start, end).await,
-        None => store.query_all(start, end).await,
-    };
-
-    match result {
-        Ok(rows) => {
-            let data: Vec<MetricsQueryRow> = rows
-                .into_iter()
-                .map(|(ts, name, labels, val)| MetricsQueryRow {
-                    timestamp: ts,
-                    metric_name: name,
-                    labels,
-                    value: val,
-                })
-                .collect();
-            Json(data).into_response()
-        }
         Err(e) => metrics_store_error(e),
     }
 }

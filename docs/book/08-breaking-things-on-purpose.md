@@ -1464,9 +1464,12 @@ leader commit a release to Raft. An unreachable target, a failed pressure
 cleanup or a lost HTTP response keeps the slot reserved. We'd rather block your
 next experiment than stack two.
 
-Council membership changes wait behind the same slot, and
-`GET /v1/chaos/status` shows the outstanding reservation's sequence, target and
-cleanup deadline, so you can see why a new experiment is refused.
+Council membership changes wait behind the same slot. A refused experiment
+names the operation that holds it (`node fault capacity is reserved by
+operation N`), so you can see why. We used to have a `GET /v1/chaos/status`
+route that showed the reservation too. Nothing ever called it, and 1.0 would
+have made us keep it, so it went
+([#3434](https://github.com/reliaburger/reliaburger/issues/3434)).
 
 What does "cleared" mean, then? Our first answer was "the target reopened its
 gate", and a cluster test caught us out. It killed a follower, cleared the

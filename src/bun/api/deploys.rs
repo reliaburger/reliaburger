@@ -136,20 +136,6 @@ pub(super) async fn deploy_cancel_handler(
     }
 }
 
-/// `GET /v1/deploys/active` — bounded, scoped operation summaries.
-pub(super) async fn deploys_active_handler(
-    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
-    State(state): State<ApiState>,
-) -> Response {
-    match scoped_snapshot(&state, auth.as_deref()).await {
-        Ok(snapshot) => Json(crate::bun::deploy_operations::ActiveDeployOperations {
-            active_deploys: snapshot.active_deploys,
-        })
-        .into_response(),
-        Err(response) => response,
-    }
-}
-
 /// `GET /v1/deploys/operations` — active intent and bounded settled receipts.
 pub(super) async fn deploys_operations_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,

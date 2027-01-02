@@ -57,12 +57,6 @@ echo "--- metric names ---"
 curl -sf http://localhost:9117/v1/metrics/keys | python3 -m json.tool 2>/dev/null || \
     curl -sf http://localhost:9117/v1/metrics/keys
 
-# Query metrics summary
-echo ""
-echo "--- metrics summary ---"
-curl -sf http://localhost:9117/v1/metrics/summary | python3 -m json.tool 2>/dev/null || \
-    curl -sf http://localhost:9117/v1/metrics/summary
-
 # Query specific metric
 echo ""
 echo "--- CPU usage data ---"

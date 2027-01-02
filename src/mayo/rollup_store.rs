@@ -798,9 +798,8 @@ impl RollupSnapshot {
         start: u64,
         end: u64,
     ) -> Result<Vec<(u64, String, String, f64)>, MayoError> {
-        // Escape the caller-supplied name: it reaches here from `/v1/metrics/rollup`
-        // and is interpolated into SQL. Without this a crafted name could drop the
-        // time/name predicates (OBS1).
+        // Escape the name: it is interpolated into SQL. Without this a
+        // crafted name could drop the time/name predicates (OBS1).
         let metric_name = crate::mayo::store::escape_sql_literal(metric_name);
         let sql = format!(
             "SELECT timestamp, metric_name, labels, SUM(sum_val) as total_sum \
@@ -818,7 +817,7 @@ impl RollupSnapshot {
     }
 
     /// Every series' cluster sums in `[start, end]`, oldest first, at most
-    /// 10,000 rows: what `/v1/metrics/rollup` returns without a name.
+    /// 10,000 rows.
     pub async fn query_all(
         &self,
         start: u64,
@@ -1614,7 +1613,7 @@ mod tests {
         );
     }
 
-    /// #2382: `/v1/metrics/rollup?name=X` over all time had no row bound.
+    /// #2382: a rollup query by name over all time had no row bound.
     /// It keeps the newest `ALL_QUERY_ROW_LIMIT` sums, oldest first.
     #[tokio::test]
     async fn a_named_rollup_query_returns_at_most_the_row_limit() {

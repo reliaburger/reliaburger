@@ -559,9 +559,7 @@ mod tests {
                 let rows = rows.clone();
                 async move { Json(rows) }
             });
-            let app = Router::new()
-                .route("/v1/metrics/rollup", handler.clone())
-                .route("/v1/metrics/rollup/owned", handler);
+            let app = Router::new().route("/v1/metrics/rollup/owned", handler);
             servers.push(tokio::spawn(async move {
                 axum::serve(listener, app).await.unwrap();
             }));
@@ -624,6 +622,8 @@ mod tests {
     #[tokio::test]
     async fn unowned_or_malformed_rollup_responses_remain_unknown() {
         use axum::{Json, Router, routing::get};
+        // Without the owned route a member answers 404, as one that serves
+        // only some other path does; with it, rows that name no owner.
         for owned_endpoint in [false, true] {
             let app = Router::new().route(
                 if owned_endpoint {

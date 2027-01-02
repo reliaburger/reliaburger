@@ -8535,9 +8535,7 @@ async fn scoped_token_is_refused_clearing_every_namespaces_faults() {
 async fn scoped_token_is_refused_cluster_wide_metrics() {
     for path in [
         "/v1/metrics?name=node_cpu_usage_percent",
-        "/v1/metrics/summary",
         "/v1/metrics/keys",
-        "/v1/metrics/rollup",
         "/v1/metrics/rollup/owned",
         "/v1/metrics/rollup/reporters",
         "/v1/metrics/cluster",
@@ -8894,6 +8892,47 @@ async fn legacy_batch_routes_are_gone() {
                 StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
             ),
             "{uri}: {status}"
+        );
+    }
+    shutdown.cancel();
+}
+
+/// #3434: four routes nothing called are gone before 1.0 would have had to
+/// keep them. Each answers what a path that was never mounted answers, and
+/// has no row in the authorisation matrix. The routes beside them stay.
+#[tokio::test]
+async fn the_four_unused_routes_are_gone() {
+    let (app, shutdown) = test_setup();
+    let (unmounted, _) = get(app.clone(), "/v1/no/such/route").await;
+    assert_eq!(unmounted, StatusCode::NOT_FOUND);
+    for path in [
+        "/v1/chaos/status",
+        "/v1/deploys/active",
+        "/v1/metrics/summary",
+        "/v1/metrics/rollup",
+    ] {
+        let (status, _) = get(app.clone(), path).await;
+        assert_eq!(status, unmounted, "{path} still answers");
+        assert!(
+            !crate::bun::authz::ROUTE_MATRIX
+                .iter()
+                .any(|route| route.path == path),
+            "{path} is still in ROUTE_MATRIX"
+        );
+    }
+    for path in [
+        "/v1/deploys/operations",
+        "/v1/metrics/keys",
+        "/v1/metrics/rollup/owned",
+        "/v1/metrics/rollup/reporters",
+    ] {
+        let (status, _) = get(app.clone(), path).await;
+        assert_ne!(status, unmounted, "{path} went with them");
+        assert!(
+            crate::bun::authz::ROUTE_MATRIX
+                .iter()
+                .any(|route| route.path == path),
+            "{path} left ROUTE_MATRIX"
         );
     }
     shutdown.cancel();
@@ -9365,16 +9404,11 @@ async fn apply_deploys_workloads() {
         other => panic!("expected Complete event, got {other:?}"),
     }
 
-    let (status, body) = get(app.clone(), "/v1/deploys/active").await;
-    assert_eq!(status, StatusCode::OK);
-    let active: crate::bun::deploy_operations::ActiveDeployOperations =
-        serde_json::from_slice(&body).unwrap();
-    assert!(active.active_deploys.is_empty());
-
     let (status, body) = get(app, "/v1/deploys/operations").await;
     assert_eq!(status, StatusCode::OK);
     let operations: crate::bun::deploy_operations::DeployOperationSnapshot =
         serde_json::from_slice(&body).unwrap();
+    assert!(operations.active_deploys.is_empty());
     assert_eq!(operations.history.len(), 1);
     assert_eq!(operations.history[0].id.as_str(), operation_id);
     assert_eq!(

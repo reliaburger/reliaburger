@@ -377,7 +377,6 @@ pub const ROUTE_MATRIX: &[Route] = &[
     // Chaos.
     route(Post, "/v1/chaos/reserve", System),
     route(Post, "/v1/chaos/fence", System),
-    route(Get, "/v1/chaos/status", AnyToken),
     // Snapshots. Reads need any token, mutations a Deployer; both are
     // additionally held to the token's app/namespace scope in the handlers,
     // and a mutation needs `deploy` on the app under a `[permission]` block.
@@ -432,9 +431,7 @@ pub const ROUTE_MATRIX: &[Route] = &[
     route(Get, "/v1/routes", AnyToken),
     // Metrics + logs + deploys.
     gated(Get, "/v1/metrics", AnyToken, Cluster(METRICS)),
-    gated(Get, "/v1/metrics/summary", AnyToken, Cluster(METRICS)),
     gated(Get, "/v1/metrics/keys", AnyToken, Cluster(METRICS)),
-    gated(Get, "/v1/metrics/rollup", AnyToken, Cluster(METRICS)),
     gated(Get, "/v1/metrics/rollup/owned", AnyToken, Cluster(METRICS)),
     gated(
         Get,
@@ -462,7 +459,6 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/logs/export", Admin, Cluster(ADMIN)),
     gated(Get, "/v1/logs/archive", Admin, Cluster(ADMIN)),
     gated(Get, "/v1/logs/archive/{name}", Admin, Cluster(ADMIN)),
-    route(Get, "/v1/deploys/active", AnyToken),
     route(Get, "/v1/deploys/operations", AnyToken),
     gated(
         Post,
