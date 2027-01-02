@@ -18057,7 +18057,7 @@ async fn rootless_discovery_adoption_restores_owned_host_forward_without_contain
     drop(journal);
     std::fs::write(
         root.path().join("discovery/discovery.json"),
-        serde_json::to_vec(&serde_json::json!({"schema": 4, "inventory": inventory})).unwrap(),
+        serde_json::to_vec(&serde_json::json!({"schema": crate::bun::discovery_owners::SCHEMA, "inventory": inventory})).unwrap(),
     )
     .unwrap();
     agent

@@ -20,7 +20,7 @@ const CHECKPOINT: &str = "discovery.json";
 const LIMIT: u64 = 16 * 1024 * 1024;
 /// The checkpoint's format. 5 no longer records the kernel's numbers for a
 /// service, which follow from its namespace and address.
-const SCHEMA: u32 = 5;
+pub(super) const SCHEMA: u32 = 5;
 
 /// Whether the original service can still have published routes or grants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

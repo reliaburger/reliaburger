@@ -1757,6 +1757,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     }
     // Ask before tidying up: a start that can't take over the kernel's rules
     // leaves the runtime's files and the rules as they are.
+    // The upgrade recovery above comes first. It changes no kernel rules, and a
+    // binary it goes back to starts afresh and asks for itself.
     if durable_kernel {
         let directory = data_base.clone();
         tokio::task::spawn_blocking(move || {

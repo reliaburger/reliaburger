@@ -5729,7 +5729,8 @@ fn persistent_policy_starts_after_a_refusal_and_a_reboot() {
         Err(error) => error.to_string(),
     };
     let left_behind = state.exists();
-    // Removing only this fixture's pins stands in for the reboot.
+    // Removing only this fixture's pins stands in for the reboot, which clears
+    // bpffs. A real reboot hasn't been tried.
     for entry in std::fs::read_dir(&owned.pin).unwrap() {
         std::fs::remove_file(entry.unwrap().path()).unwrap();
     }
