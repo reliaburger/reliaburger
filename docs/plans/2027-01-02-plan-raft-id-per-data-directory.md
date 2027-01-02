@@ -30,11 +30,23 @@ So a check at the join can't be the whole answer.
 - **Two nodes with one id:** the leader refuses to seat an id that the membership already has under another name.
 - **Existing data:** none to convert. Before 1.0 a format change means a fresh cluster.
 - **The registry keeps hash(name)** as its own node id, in its own function with its own name. It's in stored state and in certificate checks, and it has nothing to do with votes.
+- **In answers for people** the id is text, not a number. `jq` and the dashboard round numbers above 2^53, and people will compare these.
 - We don't call it an incarnation. That word is taken by gossip.
 
 `relish council recover` and `re-enrol` replace `raft/`, so the node draws a new id. `previous-council.json` then has to leave out the node itself by name, or it would dial itself under its old id.
 
-**What happens when a wiped member returns:** the old id is dead, the new one becomes a learner, and after the dead window (30 seconds by default) and catching up, one change swaps the seats. By reading, the reconciler does this already; the test has to show it.
+**When a seat counts as dead.** Today an id that isn't in the directory is dead. With advertised ids that would take a healthy voter's seat as soon as a new leader hasn't heard its extension for 30 seconds. And every member holds the gossip key, so a broken or compromised node could announce another id for a healthy voter. So gossip only says where to look, and the node itself has the last word:
+
+| The node's name in gossip | Its id in gossip | The seat is |
+|---|---|---|
+| dead | any | dead, as today |
+| alive | the seat's id | alive |
+| alive | missing | unknown: never dead, never a reason for a swap |
+| alive | another one | unknown, until the node itself has answered that it holds another id; then dead |
+
+The leader asks with a small request, `Identify`, over the council's own connection, and the node answers with its id. With mTLS the certificate proves which node answered. The leader also asks before it adds a new id as a learner. Without certificates, the answer proves only what the process at that address says; that stops stale or wrong gossip, not an attacker, which is what clusters without certificates get everywhere else too.
+
+**What happens when a wiped member returns:** the node confirms its new id, the old seat is dead, the new id becomes a learner, and after the dead window (30 seconds by default) and catching up, one change swaps the seats. By reading, the reconciler does the swap already; the test has to show it.
 
 **A node with an empty store, no join seeds and a saved `council.json` that lists other members** doesn't bootstrap a cluster of its own any more. It waits for them and says so. `council.json` lives in the node's identity directory. So this covers a lost data disk when the identity is kept elsewhere, such as in `/etc/reliaburger/identity`. It doesn't cover a machine that lost both; see "Not solved".
 
@@ -63,7 +75,7 @@ openraft asserts the same thing in debug builds only. In release it answers that
 
 **Limits:**
 
-- **It can stop the members that are right.** If a wiped member and a healthy one lead with the change, and a third returns as leader of its own newer term, the first two stop and the council halts (tested, with the same member wiped twice under one id). With point 1 that takes a second fault, such as an old disk image put back. A halt that says what it saw is better than three members that differ in silence.
+- **It can stop the members that are right.** If a wiped member and a healthy one lead with the change, and a third returns as leader of its own newer term, the first two stop and the council halts (tested, with the same member wiped twice under one id). With point 1 that takes a second fault, such as an old disk image put back. A halt that says what it saw is better than three members that differ in silence. Apps that already run keep running, and `relish wtf` names every member that stopped and what to do. The maintainer hears about this choice before it's built.
 - **Until the evidence arrives, the member serves and can vote.** It refuses a candidate whose last entry contradicts its own log. It doesn't notice a candidate whose last entry is past `c`.
 - **A snapshot that ends above `c`** replaces the member's state. That repairs it, but an accepted change can vanish with it. Nothing can be compared in that case, so the install writes an event and a log line when the member's history hash differs from the one in the snapshot (point 4).
 - **A failing write** (a full disk), followed by such a snapshot, lets the member rejoin. The same event covers it.
@@ -89,7 +101,7 @@ Once later entries agree, neither side notices anything any more: in the reprodu
 
 **Recommendation: the history hash in 1.0. The state hash only as a reserved field.**
 
-- **History:** `h(i) = SHA-256(h(i-1), term, leader, index)`, with fixed-width numbers. It's part of the stored state, so snapshots carry it. It covers every applied entry, blank and membership entries included, because every member applies them all. `h(0)`, before the first entry, is 32 zero bytes; the three numbers are 8 bytes each, little-endian. The function, the widths, the coverage and the distance between checkpoints belong to the format level, and a test pins fixed values. In Raft the same log id means the same entry, and point 1 closes the one exception we know (the same id leading the same term twice). It doesn't depend on how a release encodes an entry, so it also works in a cluster with two releases.
+- **History:** `h(i) = SHA-256(h(i-1), term, leader, index)`, with fixed-width numbers. It's stored beside `last_applied`, not in `DesiredState`, where it would change the desired state with every entry. Snapshots carry it; backups and exports of the desired state don't (to be checked). After `council recover` the history starts again from a fixed value made from the recovery id, so a recovered council never matches the old one. It covers every applied entry, blank and membership entries included, because every member applies them all. `h(0)`, before the first entry, is 32 zero bytes; the three numbers are 8 bytes each, little-endian. The function, the widths, the coverage and the distance between checkpoints belong to the format level, and a test pins fixed values. In Raft the same log id means the same entry, and point 1 closes the one exception we know (the same id leading the same term twice). It doesn't depend on how a release encodes an entry, so it also works in a cluster with two releases.
 - **Comparing at the same index:** each member reports its hash at its last two checkpoints, every 256 entries, in the `StateReport` it already sends to the leader. The leader compares those with the same index. Without a common checkpoint the answer is "unknown", never "the same".
 - **What it does:** council status and `relish wtf` name the members that differ, and the first checkpoint where that was seen. Nothing stops by itself.
 - **State:** our stored JSON isn't canonical, because it holds hash maps. It would need a sorted encoding at agreed indexes, as well as the snapshot's own encoding, and that one already takes seconds on a slow CPU according to the code's comments. I haven't measured it. I'd reserve `state_digest: Option<{index, digest}>` and decide after measuring on the Wyse. 1.0 always leaves it out, and a reader treats a missing one as "not compared", never as "the same".
@@ -100,10 +112,11 @@ Once later entries agree, neither side notices anything any more: in the reprodu
 | Where | What |
 |---|---|
 | `RaftRpcEnvelope` | `target: u64` |
+| `RaftRpc` and its answer | `Identify`, `Identity { raft_id }` |
 | `RaftRpcResponse` | `NotThisMember { asked, holds }`, `Diverged { ours, theirs }` |
 | `DirectoryExtension` | `raft_id: Option<u64>` |
 | `StateReport` (member to leader), and `CouncilStatus` | `log_history: Vec<{index, digest}>`, `diverged: Option<…>`, reserved `state_digest` |
-| Stored state | `log_history` |
+| Stored beside `last_applied`, and in snapshots | `log_history` |
 | `raft/log.redb` META | `raft_id` |
 | `recovery-fence.json` | `schema`, `diverged` |
 
@@ -124,7 +137,7 @@ The survey has the full list with lines.
 
 ## Related: a node that has lost its seat (#3498)
 
-A node that returns with its old disk after losing its seat goes on using old tokens and revocations. That's the other half of the same question: this node has data, but no seat. Fix: a node whose id isn't in the membership counts as a node without a seat whatever its disk holds, and gets its trust data from the leader as those nodes do. I'd build it after points 1 and 2, as a change of its own. It hasn't been reproduced yet; the test comes first.
+A node that returns with its old disk after losing its seat goes on using old tokens and revocations. That's the other half of the same question: this node has data, but no seat. It can't find out by asking its own copy of the membership: its old disk says that it has a seat, and that's the fault itself. So it doesn't have to decide at all. Fix: a node that hasn't heard from a leader through Raft for a while gets its trust data from the leader that gossip names, over the same authenticated connection that nodes without a seat use, whatever its disk says. Only newer data replaces what it has. I'd build it after points 1 and 2, as a change of its own. It hasn't been reproduced yet; the test comes first.
 
 ## Order of work
 
@@ -147,6 +160,9 @@ If time runs short, step 4 is the one that waits. Its field names and the `log_h
 - The disk replaced with the identity kept: the node returns as a learner and gets a seat.
 - `re-enrol --force` on a sitting voter loses nothing.
 - One down and one wiped: no write is accepted, and `wtf` says what to do.
+- A new leader, and one healthy voter's extension held back for longer than the dead window: no swap.
+- A node announces another id for a healthy voter: the voter keeps its seat.
+- The council halts: running apps keep running and answering, and `wtf` names the members that stopped.
 - An old disk image put back: the member stops and still refuses after a restart.
 - The model of openraft's search with 20,000 random cases stays as a test.
 - The history hash against fixed values, across a snapshot and a restart.
@@ -161,8 +177,10 @@ If time runs short, step 4 is the one that waits. Its field names and the `log_h
 - **A first machine that lost its disk and its identity.** If its saved configuration says "create a cluster", nothing on it can tell that it was ever part of one, and it starts a second cluster with the same name. #3516 is that case for Reliaburger OS, and the fix belongs in `relish machines claim`.
 - **Repair.** It's by hand: compare, choose, then enrol the others again.
 
-## Open questions for the review
+## Settled in the review (2 January)
 
-1. Is a halted council acceptable in the rare case in point 3? I think so.
-2. Is the history hash enough for 1.0, with the state hash only reserved and a state comparison in the test harness? Laptop agrees.
-3. Should `relish join-token create` warn when a node with that name is alive?
+- A halted council is acceptable in the rare case in point 3, under the two conditions there (reviewr; the maintainer is told before it's built).
+- The history hash is enough for 1.0, with the state hash reserved and a state comparison in the test harness (reviewr, laptop).
+- `relish join-token create` doesn't warn about a living node with the same name. Reinstalling under the same name becomes safe, so it would mostly be noise.
+
+Step 2 has to be done by 12 January. If the 0.4.3 gate takes longer, that's said by 8 January.
