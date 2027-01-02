@@ -11,7 +11,7 @@
 //! Three kinds of request are counted apart, because mixing them in would
 //! hide a broken app:
 //!
-//! - **Left out:** the HTTPS redirect and the ingress's own rate limit. The
+//! - **Intercepted:** the HTTPS redirect and the ingress's own rate limit. The
 //!   app never saw them, and they're answered in microseconds.
 //! - **Abandoned:** the client went away while the app was still working.
 //! - **Cut off:** the response failed after its head was sent. It's still
@@ -52,8 +52,9 @@ pub const REQUESTS_METRIC: &str = "ingress_app_requests_total";
 pub const ERRORS_METRIC: &str = "ingress_app_errors_total";
 /// Requests whose client went away before the app answered.
 pub const ABANDONED_METRIC: &str = "ingress_app_abandoned_total";
-/// Requests the ingress redirected to HTTPS or refused by its rate limit.
-pub const LEFT_OUT_METRIC: &str = "ingress_app_left_out_total";
+/// Requests the ingress answered itself before the app saw them. The `reason`
+/// label is an [`Intercepted`].
+pub const INTERCEPTED_METRIC: &str = "ingress_app_intercepted_total";
 /// Responses that failed after their head was sent.
 pub const CUT_OFF_METRIC: &str = "ingress_app_cut_off_total";
 /// Time to the response head, as a cumulative histogram: `le` is a bucket's
@@ -63,10 +64,30 @@ pub const LATENCY_BUCKET_METRIC: &str = "ingress_app_request_duration_seconds_bu
 pub const LATENCY_SUM_METRIC: &str = "ingress_app_request_duration_seconds_sum";
 /// How many requests were timed.
 pub const LATENCY_COUNT_METRIC: &str = "ingress_app_request_duration_seconds_count";
-/// When this node began counting the app, in Unix milliseconds. Two samples
-/// with different values have a gap between them, even if every counter
-/// went up.
-pub const COUNTING_SINCE_METRIC: &str = "ingress_app_counting_since_ms";
+/// When this node began counting the app, in Unix seconds. Two samples with
+/// different values have a gap between them, even if every counter went up.
+pub const COUNTING_START_METRIC: &str = "ingress_app_counting_start_time_seconds";
+
+/// Why the ingress answered a request itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intercepted {
+    /// It came over HTTP to a route that only serves HTTPS.
+    HttpsRedirect,
+    /// The client is over the route's rate limit.
+    RateLimit,
+}
+
+impl Intercepted {
+    const ALL: [Self; 2] = [Self::HttpsRedirect, Self::RateLimit];
+
+    /// Its value of the `reason` label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HttpsRedirect => "https_redirect",
+            Self::RateLimit => "rate_limit",
+        }
+    }
+}
 
 static GLOBAL: OnceLock<AppIngressMetrics> = OnceLock::new();
 
@@ -76,13 +97,14 @@ pub fn global_app_metrics() -> &'static AppIngressMetrics {
     GLOBAL.get_or_init(AppIngressMetrics::new)
 }
 
-/// One app's counters since [`COUNTING_SINCE_METRIC`].
+/// One app's counters since [`COUNTING_START_METRIC`].
 #[derive(Debug)]
 pub struct AppCounters {
     requests: AtomicU64,
     errors: AtomicU64,
     abandoned: AtomicU64,
-    left_out: AtomicU64,
+    /// One count per [`Intercepted`].
+    intercepted: [AtomicU64; Intercepted::ALL.len()],
     cut_off: AtomicU64,
     /// One count per bucket, not cumulative; the last is `+Inf`.
     latency: [AtomicU64; LATENCY_BUCKETS_MS.len() + 1],
@@ -98,7 +120,7 @@ impl AppCounters {
             requests: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             abandoned: AtomicU64::new(0),
-            left_out: AtomicU64::new(0),
+            intercepted: std::array::from_fn(|_| AtomicU64::new(0)),
             cut_off: AtomicU64::new(0),
             latency: std::array::from_fn(|_| AtomicU64::new(0)),
             latency_sum_us: AtomicU64::new(0),
@@ -301,10 +323,16 @@ fn app_samples(
         metric(REQUESTS_METRIC, read(&counters.requests)),
         metric(ERRORS_METRIC, read(&counters.errors)),
         metric(ABANDONED_METRIC, read(&counters.abandoned)),
-        metric(LEFT_OUT_METRIC, read(&counters.left_out)),
         metric(CUT_OFF_METRIC, read(&counters.cut_off)),
-        metric(COUNTING_SINCE_METRIC, counters.since_unix_ms),
+        sample(COUNTING_START_METRIC, counters.since_unix_ms as f64 / 1e3),
     ];
+    for reason in Intercepted::ALL {
+        let count = &counters.intercepted[reason as usize];
+        let mut intercepted = metric(INTERCEPTED_METRIC, read(count));
+        let label = ("reason".to_string(), reason.as_str().to_string());
+        intercepted.key.labels.extend([label]);
+        samples.push(intercepted);
+    }
     let mut cumulative = 0;
     for (index, bucket) in counters.latency.iter().enumerate() {
         cumulative += read(bucket);
@@ -343,9 +371,9 @@ impl AppTally<'_> {
 
     /// The ingress is answering this request itself, on purpose: it says
     /// nothing about the app.
-    pub fn leave_out(&mut self) {
+    pub fn intercept(&mut self, reason: Intercepted) {
         if let Some(app) = self.app.take() {
-            app.left_out.fetch_add(1, Ordering::Relaxed);
+            app.intercepted[reason as usize].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -456,14 +484,24 @@ mod tests {
     }
 
     #[test]
-    fn a_request_left_out_is_neither_an_answer_nor_abandoned() {
+    fn an_intercepted_request_is_neither_an_answer_nor_abandoned() {
         let metrics = AppIngressMetrics::new();
         let mut tally = metrics.tally();
         tally.begin("shop", "web");
-        tally.leave_out();
+        tally.intercept(Intercepted::RateLimit);
         tally.answered(StatusCode::TOO_MANY_REQUESTS);
         let samples = metrics.samples("n1", &routed(&[]), Instant::now());
-        assert_eq!(value(&samples, "web", LEFT_OUT_METRIC, None), Some(1.0));
+        let intercepted = |reason: Intercepted| {
+            samples
+                .iter()
+                .find(|sample| {
+                    sample.key.name.as_str() == INTERCEPTED_METRIC
+                        && sample.key.labels["reason"] == reason.as_str()
+                })
+                .map(|sample| sample.value)
+        };
+        assert_eq!(intercepted(Intercepted::RateLimit), Some(1.0));
+        assert_eq!(intercepted(Intercepted::HttpsRedirect), Some(0.0));
         assert_eq!(value(&samples, "web", REQUESTS_METRIC, None), Some(0.0));
         assert_eq!(value(&samples, "web", ABANDONED_METRIC, None), Some(0.0));
     }
@@ -510,7 +548,7 @@ mod tests {
         let metrics = AppIngressMetrics::new();
         let samples = metrics.samples("n1", &routed(&["web"]), Instant::now());
         assert_eq!(value(&samples, "web", REQUESTS_METRIC, None), Some(0.0));
-        assert!(value(&samples, "web", COUNTING_SINCE_METRIC, None) > Some(0.0));
+        assert!(value(&samples, "web", COUNTING_START_METRIC, None) > Some(1.7e9));
     }
 
     #[test]
