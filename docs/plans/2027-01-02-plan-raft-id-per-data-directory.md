@@ -36,7 +36,7 @@ So a check at the join can't be the whole answer.
 
 **What happens when a wiped member returns:** the old id is dead, the new one becomes a learner, and after the dead window (30 seconds by default) and catching up, one change swaps the seats. By reading, the reconciler does this already; the test has to show it.
 
-**A node with an empty store, no join seeds and a saved `council.json` that lists other members** doesn't bootstrap a cluster of its own any more. It waits for them and says so.
+**A node with an empty store, no join seeds and a saved `council.json` that lists other members** doesn't bootstrap a cluster of its own any more. It waits for them and says so. `council.json` lives in the node's identity directory. So this covers a lost data disk when the identity is kept elsewhere, such as in `/etc/reliaburger/identity`. It doesn't cover a machine that lost both; see "Not solved".
 
 ## 2. Naming the receiver
 
@@ -89,10 +89,11 @@ Once later entries agree, neither side notices anything any more: in the reprodu
 
 **Recommendation: the history hash in 1.0. The state hash only as a reserved field.**
 
-- **History:** `h(i) = SHA-256(h(i-1), term, leader, index)`, with fixed-width numbers. It's part of the stored state, so snapshots carry it. In Raft the same log id means the same entry, and point 1 closes the one exception we know (the same id leading the same term twice). It doesn't depend on how a release encodes an entry, so it also works in a cluster with two releases.
-- **Comparing at the same index:** each member reports its hash at its last two checkpoints, every 256 entries. The leader compares those with the same index. Without a common checkpoint the answer is "unknown", never "the same".
+- **History:** `h(i) = SHA-256(h(i-1), term, leader, index)`, with fixed-width numbers. It's part of the stored state, so snapshots carry it. It covers every applied entry, blank and membership entries included, because every member applies them all. `h(0)`, before the first entry, is 32 zero bytes; the three numbers are 8 bytes each, little-endian. The function, the widths, the coverage and the distance between checkpoints belong to the format level, and a test pins fixed values. In Raft the same log id means the same entry, and point 1 closes the one exception we know (the same id leading the same term twice). It doesn't depend on how a release encodes an entry, so it also works in a cluster with two releases.
+- **Comparing at the same index:** each member reports its hash at its last two checkpoints, every 256 entries, in the `StateReport` it already sends to the leader. The leader compares those with the same index. Without a common checkpoint the answer is "unknown", never "the same".
 - **What it does:** council status and `relish wtf` name the members that differ, and the first checkpoint where that was seen. Nothing stops by itself.
-- **State:** our stored JSON isn't canonical, because it holds hash maps. It would need a sorted encoding at agreed indexes, as well as the snapshot's own encoding, and that one already takes seconds on a slow CPU according to the code's comments. I haven't measured it. I'd reserve `state_digest: Option<{index, digest}>` and decide after measuring on the Wyse.
+- **State:** our stored JSON isn't canonical, because it holds hash maps. It would need a sorted encoding at agreed indexes, as well as the snapshot's own encoding, and that one already takes seconds on a slow CPU according to the code's comments. I haven't measured it. I'd reserve `state_digest: Option<{index, digest}>` and decide after measuring on the Wyse. 1.0 always leaves it out, and a reader treats a missing one as "not compared", never as "the same".
+- **The case the history hash can't see** is the one 1.x brings: two releases apply the same entry to different results. In 1.0 the tests have to catch that. The mixed-release runs (#3411) and the recording run (#3408) export every member's stored state at the end, compare it in sorted form and fail on any difference. That needs nothing on the wire and no canonical encoding in Bun.
 
 ## Names for the format list (to laptop by 10 January)
 
@@ -101,7 +102,7 @@ Once later entries agree, neither side notices anything any more: in the reprodu
 | `RaftRpcEnvelope` | `target: u64` |
 | `RaftRpcResponse` | `NotThisMember { asked, holds }`, `Diverged { ours, theirs }` |
 | `DirectoryExtension` | `raft_id: Option<u64>` |
-| Member's report to the leader, and `CouncilStatus` | `log_history: Vec<{index, digest}>`, `diverged: Option<…>`, reserved `state_digest` |
+| `StateReport` (member to leader), and `CouncilStatus` | `log_history: Vec<{index, digest}>`, `diverged: Option<…>`, reserved `state_digest` |
 | Stored state | `log_history` |
 | `raft/log.redb` META | `raft_id` |
 | `recovery-fence.json` | `schema`, `diverged` |
@@ -119,7 +120,7 @@ Otherwise a dead seat and a live node with the same name are mixed up:
 
 The survey has the full list with lines.
 
-**One member down and one wiped, out of three:** the council now stops. That's right, but new. `relish wtf` must say so, and say what to do: bring the member that is down back, or recover the council.
+**One member down and one wiped, out of three:** the council now stops. That's right, but new. `relish wtf` must say so, and say what to do: bring the member that is down back, or recover the council. Replacing a disk in a three-node cluster is now a job with an order: all other members up first, then the disk, then wait until the node has its seat. The manual gets that as a procedure.
 
 ## Related: a node that has lost its seat (#3498)
 
@@ -136,7 +137,7 @@ A node that returns with its old disk after losing its seat goes on using old to
 | 5 | Manual, book and changelog; all in review | 18 January |
 | 6 | #3498 | after step 2, in parallel |
 
-If time runs short, step 4 goes first and its fields stay reserved. Steps 2 and 3 are what 1.0 promises.
+If time runs short, step 4 is the one that waits. Its field names and the `log_history` slot in the stored state still land by 24 January, unused, because adding stored state later needs a new format level. Steps 2 and 3 are what 1.0 promises.
 
 ## Tests
 
@@ -157,10 +158,11 @@ If time runs short, step 4 goes first and its fields stay reserved. Steps 2 and 
 
 - **An old disk image or VM snapshot put back** brings back an old vote with the old id. The member can vote twice in a term it has forgotten. Point 3 notices the result in many cases but doesn't prevent it. The manual says never to restore a council member's data directory, and to enrol it again instead.
 - **Two running machines with the same name.** Gossip proves only that they belong to the cluster.
+- **A first machine that lost its disk and its identity.** If its saved configuration says "create a cluster", nothing on it can tell that it was ever part of one, and it starts a second cluster with the same name. #3516 is that case for Reliaburger OS, and the fix belongs in `relish machines claim`.
 - **Repair.** It's by hand: compare, choose, then enrol the others again.
 
 ## Open questions for the review
 
 1. Is a halted council acceptable in the rare case in point 3? I think so.
-2. Is the history hash enough for 1.0, with the state hash only reserved?
+2. Is the history hash enough for 1.0, with the state hash only reserved and a state comparison in the test harness? Laptop agrees.
 3. Should `relish join-token create` warn when a node with that name is alive?
