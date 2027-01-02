@@ -136,6 +136,9 @@ pub struct CouncilNode {
     /// its tokens (#2538), for a node whose own replica holds none because
     /// it has no Raft seat (#1477). `None` until it has fetched one.
     leader_security_view: tokio::sync::RwLock<Option<crate::sesame::security_view::SecurityView>>,
+    /// The last entry in this node's log when it started, which its replica
+    /// may not have applied yet (#3490). `None` for an empty log.
+    last_log_index_at_start: Option<u64>,
     /// When this node last adopted the leader's view, or when it started if
     /// it never has. Only a node with no Raft seat adopts one.
     leader_view_adopted: watch::Sender<std::time::Instant>,
@@ -224,6 +227,13 @@ impl CouncilNode {
             .await
             .map_err(|e| CouncilError::Fatal(e.to_string()))?
             .is_some();
+        // Read before openraft starts, which may truncate or extend the log.
+        let last_log_index_at_start = log_store
+            .get_log_state()
+            .await
+            .map_err(|e| CouncilError::Fatal(e.to_string()))?
+            .last_log_id
+            .map(|last| last.index);
         let mut openraft_config = config.to_openraft_config();
         openraft_config.enable_elect = !returning;
         let raft_config = Arc::new(
@@ -264,6 +274,7 @@ impl CouncilNode {
             leader_security_view: tokio::sync::RwLock::new(None),
             leader_view_adopted: watch::Sender::new(std::time::Instant::now()),
             state_machine,
+            last_log_index_at_start,
             node_fault_membership: tokio::sync::Mutex::new(()),
             consumer_contacts: tokio::sync::Mutex::new(crate::onion::lease::ConsumerContacts::new(
                 std::time::Instant::now(),
@@ -975,21 +986,36 @@ impl CouncilNode {
     /// came earlier in the log, or when it holds the leader's view. The
     /// first can't ask for a seeded security state instead: a cluster set up
     /// without a bootstrap file has none until its first token.
+    ///
+    /// A voter back from a restart must also have applied what its log held
+    /// when it started, or an old snapshot would hide a token the log has. A
+    /// voter cut off before the first token was replicated to it can't tell.
     pub async fn knows_no_token_exists(&self) -> bool {
         // Copied out of the borrow before the replica's lock is taken.
-        let id = self.raft.metrics().borrow().id;
+        let (id, last_log_index) = {
+            let metrics = self.raft.metrics();
+            let metrics = metrics.borrow();
+            (metrics.id, metrics.last_log_index)
+        };
+        // A new leader may have cut entries that never committed off the end
+        // of the log: this node will never apply those.
+        let owed = match (self.last_log_index_at_start, last_log_index) {
+            (Some(at_start), Some(now)) => Some(at_start.min(now)),
+            (at_start, _) => at_start,
+        };
         let from_replica = self
             .state_machine
             .read_desired(|state| {
                 if !state.security_state.api_tokens.is_empty() {
                     return Some(false);
                 }
-                state
+                let is_voter = state
                     .last_membership
                     .membership()
                     .voter_ids()
-                    .any(|voter| voter == id)
-                    .then_some(true)
+                    .any(|voter| voter == id);
+                let applied = state.last_applied_log.map(|last| last.index);
+                is_voter.then_some(applied >= owed)
             })
             .await;
         match from_replica {
@@ -3320,6 +3346,106 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// Three voters without a token. The leader then commits `entry`, and one
+    /// follower restarts, cut off, with the entry in its log but not applied,
+    /// as after a crash that lost the committed pointer. Returns the nodes
+    /// that still run, with that follower last, and the router.
+    async fn follower_back_with_an_unapplied(
+        entry: RaftRequest,
+    ) -> (Vec<CouncilNode>, InMemoryRaftRouter) {
+        use openraft::storage::RaftLogStorage;
+
+        let (mut nodes, mut stores, router) = create_cluster_keeping_stores(3).await;
+        init_cluster(&nodes).await;
+        let leader_id = find_leader(&nodes).await.raft_id;
+        let leader = nodes.iter().position(|n| n.raft_id == leader_id).unwrap();
+        let back = (0..3).find(|index| *index != leader).unwrap();
+
+        nodes[leader].write(RaftRequest::Noop).await.unwrap();
+        let before = nodes[leader].metrics().borrow().last_applied.unwrap();
+        applied_at_least(&nodes[back], before.index).await;
+        assert!(nodes[back].knows_no_token_exists().await);
+        nodes[leader].write(entry).await.unwrap();
+        applied_at_least(&nodes[back], before.index + 1).await;
+
+        let stopped = nodes.remove(back);
+        stopped.shutdown().await.unwrap();
+        let back_id = stopped.raft_id;
+        for peer in (1..=3).filter(|id| *id != back_id) {
+            router.partition(back_id, peer).await;
+        }
+        stores[back].save_committed(Some(before)).await.unwrap();
+        let node = restart(back_id, &stores[back], &router).await;
+        router.register(back_id, &node).await;
+        nodes.push(node);
+        (nodes, router)
+    }
+
+    async fn applied_at_least(node: &CouncilNode, index: u64) {
+        node.raft()
+            .wait(Some(Duration::from_secs(10)))
+            .applied_index_at_least(Some(index), "the entry is applied")
+            .await
+            .unwrap();
+    }
+
+    /// #3490: what the log holds tells a cut-off voter that it's behind,
+    /// though its replica shows a voter and no token.
+    #[tokio::test]
+    async fn a_voter_back_with_a_token_it_has_not_applied_does_not_claim_there_is_none() {
+        let token = crate::sesame::token::create_token(
+            "first",
+            crate::sesame::types::ApiRole::Admin,
+            Default::default(),
+            None,
+        )
+        .unwrap()
+        .token;
+        let (nodes, _router) =
+            follower_back_with_an_unapplied(RaftRequest::CreateApiToken(token)).await;
+        let back = nodes.last().unwrap();
+        assert!(
+            back.api_tokens().await.is_empty(),
+            "it was applied after all"
+        );
+        assert!(!back.knows_no_token_exists().await);
+        for node in &nodes {
+            node.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_voter_back_on_its_log_knows_there_is_no_token_once_it_has_caught_up() {
+        let (nodes, router) = follower_back_with_an_unapplied(RaftRequest::Noop).await;
+        let back = nodes.last().unwrap();
+        assert!(!back.knows_no_token_exists().await);
+        router.heal().await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !back.knows_no_token_exists().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the voter never caught up");
+        for node in &nodes {
+            node.shutdown().await.unwrap();
+        }
+    }
+
+    /// A lone voter's clean stop leaves nothing to apply, so it opens at once.
+    #[tokio::test]
+    async fn a_lone_voter_back_from_a_clean_stop_knows_at_once_that_there_is_no_token() {
+        let (nodes, stores, router) = create_cluster_keeping_stores(1).await;
+        init_cluster(&nodes).await;
+        nodes[0].write(RaftRequest::Noop).await.unwrap();
+        assert!(nodes[0].knows_no_token_exists().await);
+        nodes[0].shutdown().await.unwrap();
+
+        let back = restart(1, &stores[0], &router).await;
+        assert!(back.knows_no_token_exists().await);
+        back.shutdown().await.unwrap();
     }
 
     async fn wait_for_release(node: &CouncilNode, within: Duration) -> bool {
