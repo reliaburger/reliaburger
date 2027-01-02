@@ -2315,8 +2315,8 @@ fn home_problem_finding(
             finding(
                 "volume-home-full",
                 format!(
-                    "make room on {node}: move another app off it (`relish move NAMESPACE/APP \
-                     --to NODE`), or ask for less `cpu` and `memory` in this app's spec and \
+                    "make room on {node}: move another app off it (`relish move <namespace>/<app> \
+                     --to <node>`), or ask for less `cpu` and `memory` in this app's spec and \
                      apply it; the app starts there with its data on the next pass; {keep}"
                 ),
             ),
