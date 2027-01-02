@@ -5,6 +5,8 @@
 //! proves nothing, whatever its numbers say, and a broken bound comes before
 //! a changed request rate, because a broken app drives its traffic away.
 
+use serde::{Deserialize, Serialize};
+
 use crate::wrapper::app_metrics::LATENCY_BUCKETS_MS;
 
 /// Fewest requests in a window that can settle an error rate.
@@ -16,7 +18,8 @@ pub const MIN_REQUESTS_FOR_P99: u64 = 300;
 
 /// An error rate in parts per million, so comparisons stay in integers.
 /// `1%` is 10,000.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct PartsPerMillion(pub u32);
 
 /// What has to hold. Every bound is "at most".
@@ -100,7 +103,8 @@ fn over_one_percent(part: u64, whole: u64) -> Option<bool> {
 }
 
 /// A latency read from a histogram: a bound, never an exact time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Latency {
     /// At most this many milliseconds.
     AtMostMs(u64),
@@ -110,7 +114,8 @@ pub enum Latency {
 
 /// Something other than the checked change that touched the app, or the
 /// fault's target, during the checked time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Disturbance {
     /// Its spec was changed again.
     SpecChanged { app: String },
@@ -118,6 +123,8 @@ pub enum Disturbance {
     ReplicasChanged { app: String },
     /// It was stopped.
     Stopped { app: String },
+    /// It was deleted.
+    Deleted { app: String },
     /// A replica moved, or a node it runs on was drained.
     Moved { app: String },
     /// A fault that isn't the check's own.
@@ -166,7 +173,8 @@ pub struct Evidence {
 }
 
 /// Which window settled the verdict.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Stage {
     /// The window after the rollout.
     Calm,
@@ -175,7 +183,8 @@ pub enum Stage {
 }
 
 /// A measure a bound is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Measure {
     /// 5xx answers as a share of all answers.
     ErrorRate,
@@ -186,16 +195,23 @@ pub enum Measure {
 }
 
 /// Why a check failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Failure {
     /// The measure went over its bound.
     Broken(Measure),
     /// Not every replica was ready at the end of the window.
     NotReady,
+    /// The rollout of this app failed, so no window began. The leader says
+    /// this one and the next; the judge only sees a finished rollout.
+    RolloutFailed { app: String },
+    /// This app wasn't ready on the new spec in the time a rollout gets.
+    RolloutTimedOut { app: String },
 }
 
 /// Why a check proved nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Doubt {
     /// Something else happened in the window.
     Disturbed(Vec<Disturbance>),
@@ -216,10 +232,19 @@ pub enum Doubt {
     AbandonedDecide { measure: Measure, abandoned: u64 },
     /// The request rate is under half or over twice the rate before.
     RateChanged,
+    /// The fault was refused when its turn came. The leader says this one
+    /// and the next two; the judge only sees windows that ran.
+    FaultRefused { reason: String },
+    /// The fault was gone before its time was up.
+    FaultEndedEarly,
+    /// Nobody led the council for so long after the last window that the
+    /// counts can't be relied on.
+    JudgedTooLate,
 }
 
 /// The answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Verdict {
     /// Every bound held in every window.
     Held,
@@ -230,7 +255,8 @@ pub enum Verdict {
 }
 
 /// The verdict, and the window that settled it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Judgement {
     /// The answer.
     pub verdict: Verdict,
@@ -447,14 +473,17 @@ pub fn old_version_was_as_bad(evidence: &Evidence, judgement: &Judgement) -> boo
     };
     failures
         .iter()
-        .all(|failure| as_bad(*failure, before, after).unwrap_or(false))
+        .all(|failure| as_bad(failure, before, after).unwrap_or(false))
 }
 
 /// Whether `before` was at least as bad as `after` at `failure`, or `None`
 /// when that isn't known.
-fn as_bad(failure: Failure, before: &Window, after: &Window) -> Option<bool> {
+fn as_bad(failure: &Failure, before: &Window, after: &Window) -> Option<bool> {
     Some(match failure {
-        Failure::NotReady => !before.ready_at_end,
+        // A rollout that never got there left the app not ready.
+        Failure::NotReady | Failure::RolloutFailed { .. } | Failure::RolloutTimedOut { .. } => {
+            !before.ready_at_end
+        }
         Failure::Broken(Measure::Restarts) => {
             // Per second, as the windows can differ in length.
             u128::from(before.restarts?) * u128::from(after.seconds)

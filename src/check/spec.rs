@@ -71,7 +71,9 @@ pub enum CheckError {
         namespace: String,
     },
     /// The check has nothing to hold the app to.
-    #[error("[check.{check}] has no bound: add error_rate, p99 or restarts")]
+    #[error(
+        "[check.{check}] has no bound: add restarts = 0, which works for any app, or error_rate = \"1%\" for one with an ingress"
+    )]
     NoBound {
         /// The check.
         check: String,
@@ -118,7 +120,7 @@ pub enum CheckError {
     },
     /// Requests can't be counted for an app the ingress doesn't serve.
     #[error(
-        "[check.{check}] {field} is measured at the ingress, and {app} has no [app.{app}.ingress]; use restarts, or check the app in front of it"
+        "[check.{check}] {field} counts requests at the ingress, and {app} has no [app.{app}.ingress]; add one, or use restarts = 0 instead, which works for any app"
     )]
     NoIngress {
         /// The check.
@@ -777,6 +779,14 @@ mod tests {
             ))
             .unwrap_err();
             assert!(error.contains("[app.db.ingress]"), "{error}");
+            // The way out it offers works, so nobody goes in a circle.
+            assert!(error.contains("restarts = 0"), "{error}");
+            assert!(
+                resolve_text(&format!(
+                    "{WEB}\n[check.a]\nnamespace = \"shop\"\napp = \"db\"\nrestarts = 0\nfor = \"5m\""
+                ))
+                .is_ok()
+            );
         }
     }
 

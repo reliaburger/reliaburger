@@ -6,4 +6,5 @@
 //! [`spec`] reads the check itself and refuses one that couldn't be judged.
 
 pub mod judge;
+pub mod record;
 pub mod spec;
