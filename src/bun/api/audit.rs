@@ -33,6 +33,11 @@ pub(crate) struct AuditedRoute {
 /// request ended in another way than the route's action says: a set-aside
 /// that moved nothing records `os.state_reread`, not `os.state_set_aside`.
 /// The layer then adds no record of its own.
+///
+/// It switches the route's audit record off, so it is only as good as the
+/// handler's own record: a handler that sets it and records nothing leaves
+/// a change unaudited. No other handler should use it without a review of
+/// that handler's record on every path that sets the marker.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct AuditedByHandler;
 

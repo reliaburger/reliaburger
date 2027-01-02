@@ -1571,6 +1571,45 @@ async fn a_saved_os_update_state_that_reads_again_is_judged_not_moved_and_audite
     shutdown.cancel();
 }
 
+/// A re-read leaves exactly one audit record, whatever its action: the
+/// handler's `os.state_reread`. The route's own `os.state_set_aside` would
+/// be a second one, for a move that didn't happen.
+#[tokio::test]
+async fn a_reread_leaves_exactly_one_audit_record() {
+    let (admin, admin_key) = named_user_token("operator", ApiRole::Admin);
+    let audit = audited();
+    let (app, shutdown) = refusing_router(vec![admin], &audit).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state_file = dir.path().join("os-update.json");
+    std::fs::write(&state_file, b"\0\0\0").unwrap();
+    let slot = crate::os::slot::OsSlot::new(
+        crate::os::slot::SlotPaths {
+            state_file: state_file.clone(),
+            boot_count: dir.path().join("LoaderBootCountPath"),
+            ..Default::default()
+        },
+        "x86_64",
+        Vec::new(),
+        Some("2026.41.0".into()),
+    );
+    std::fs::write(
+        &state_file,
+        br#"{"schema":1,"state":"rebooting","target":"2026.42.0"}"#,
+    )
+    .unwrap();
+    let app = app.layer(axum::Extension(slot));
+    let before = audit.log.query(AuditFilter::default()).await.unwrap();
+    assert!(before.is_empty(), "{before:?}");
+
+    let (status, reply) = call(&app, "POST", "/v1/os/state/set-aside", &admin_key, "").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let records = audit.log.query(AuditFilter::default()).await.unwrap();
+    let actions: Vec<&str> = records.iter().map(|r| r.action.as_str()).collect();
+    assert_eq!(actions, vec!["os.state_reread"], "{records:?}");
+    shutdown.cancel();
+}
+
 /// A standalone router whose agent says no app is deployed and removes any
 /// volume it's asked to, reporting 4,096 bytes freed.
 async fn volume_removing_router(
