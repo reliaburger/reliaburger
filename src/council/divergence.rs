@@ -164,6 +164,107 @@ mod tests {
         assert!(found(id(6, 3, 7)), "a newer leader's entry below ours");
     }
 
+    /// How one leader's replication to one member ended.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Outcome {
+        Noticed { appends: usize },
+        Healed,
+        AcknowledgedTheLeadersOwnEntry,
+    }
+
+    /// openraft 0.9.26's search for where a member's log matches the
+    /// leader's (`ProgressEntry::next_send`), against a member that answers
+    /// as a release build does: yes to anything at or below its commit
+    /// point. `leader` and `member` hold one log id per index.
+    fn replicate(
+        leader: &[LogId<u64>],
+        purged: usize,
+        batch: usize,
+        member: &[LogId<u64>],
+        committed: LogId<u64>,
+    ) -> Outcome {
+        let own_term = leader.last().unwrap().leader_id.term;
+        // Both as "next index": 0 is nothing matched yet.
+        let (mut matched, mut end) = (0, leader.len());
+        for appends in 1.. {
+            if end < purged {
+                let snapshot = leader[purged - 1];
+                return match conflict(committed, [snapshot]) {
+                    Some(_) => Outcome::Noticed { appends },
+                    None => Outcome::Healed,
+                };
+            }
+            let start = (matched + (end - matched) / 16 * 8).max(purged);
+            let stop = (start + batch).min(leader.len());
+            let previous = start.checked_sub(1).map(|index| leader[index]);
+            let sent = &leader[start..stop];
+            if conflict(committed, previous.into_iter().chain(sent.iter().copied())).is_some() {
+                return Outcome::Noticed { appends };
+            }
+            let has = |id: LogId<u64>| {
+                id.index <= committed.index || member.get(id.index as usize) == Some(&id)
+            };
+            match previous {
+                Some(previous) if !has(previous) => end = previous.index as usize,
+                _ if leader[..stop].last().unwrap().leader_id.term == own_term => {
+                    return Outcome::AcknowledgedTheLeadersOwnEntry;
+                }
+                _ => {
+                    matched = stop;
+                    end = end.max(matched);
+                }
+            }
+        }
+        unreachable!("the search ends")
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(20_000))]
+
+        /// A commit needs acknowledgements of an entry of the leader's own
+        /// term, so this is what matters: a member that lost an applied
+        /// entry never gives one. It notices first, or a snapshot that ends
+        /// above its commit point replaces its whole state.
+        #[test]
+        fn a_diverged_member_never_acknowledges_the_leaders_own_entry(
+            shared in 1_usize..400,
+            applied in 1_usize..400,
+            not_committed in 0_usize..20,
+            leader_is_on_the_older_branch: bool,
+            inherited in 0_usize..400,
+            own in 1_usize..400,
+            purged_percent in 0_usize..100,
+            batch in 1_usize..301,
+        ) {
+            let log = |tails: &[(u64, usize)]| {
+                let terms = std::iter::repeat_n(1, shared)
+                    .chain(tails.iter().flat_map(|(term, n)| std::iter::repeat_n(*term, *n)));
+                terms.enumerate().map(|(at, term)| id(term, 1, at as u64)).collect::<Vec<_>>()
+            };
+            let (theirs, ours) = if leader_is_on_the_older_branch { (2, 3) } else { (3, 2) };
+            let member = log(&[(ours, applied + not_committed)]);
+            let leader = log(&[(theirs, inherited), (4, own)]);
+            let committed = member[shared + applied - 1];
+            let purged = leader.len() * purged_percent / 100;
+            let outcome = replicate(&leader, purged, batch, &member, committed);
+            proptest::prop_assert_ne!(outcome, Outcome::AcknowledgedTheLeadersOwnEntry);
+        }
+    }
+
+    /// The append that gives it away needn't be the first one.
+    #[test]
+    fn a_long_log_takes_several_appends_to_notice() {
+        let log = |term, n: u64| {
+            (0..5_000)
+                .map(|at| id(1, 1, at))
+                .chain((5_000..5_000 + n).map(|at| id(term, 1, at)))
+                .collect::<Vec<_>>()
+        };
+        let (member, leader) = (log(2, 1), log(3, 2));
+        let outcome = replicate(&leader, 0, 300, &member, member[5_000]);
+        assert_eq!(outcome, Outcome::Noticed { appends: 4 });
+    }
+
     /// One member serving Raft on loopback from a data directory.
     struct Member {
         node: CouncilNode,
@@ -290,6 +391,8 @@ mod tests {
     type Answer =
         Result<AppendEntriesResponse<u64>, RPCError<u64, CouncilNodeInfo, RaftError<u64>>>;
 
+    // The error is openraft's own type.
+    #[allow(clippy::result_large_err)]
     async fn send(
         leader: &mut TcpRaftNetwork,
         request: AppendEntriesRequest<TypeConfig>,
@@ -543,6 +646,8 @@ mod tests {
     >;
 
     /// Leader 3's snapshot, in one chunk: `entries` after the founding one.
+    // The error is openraft's own type.
+    #[allow(clippy::result_large_err)]
     async fn send_snapshot(member: &Member, entries: Vec<Entry<TypeConfig>>) -> SnapshotAnswer {
         use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
         let mut source = crate::council::state_machine::CouncilStateMachine::new();
