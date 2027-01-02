@@ -97,6 +97,68 @@ entry and a vote, and redb (4) defines the file. An upgrade of either that
 changes stored bytes is a format change like any other. The fixtures below
 catch it.
 
+### Every directory Bun owns carries the stamp
+
+The data directory has a stamp, `state-format.json`: the highest level anything in it may have been written at. Bun
+checks it before it reads node state, raises it before the first write in a new shape, and never lowers it. A binary
+refuses a stamp above its own range. That is what lets the files inside stay as they are: a later release writes
+nothing new before the level is raised, and once it is raised an older binary stops at the stamp. So a file in a
+stamped directory needs no number of its own.
+
+That only covers the data directory, and most of what decides something about a workload's data isn't in it. By
+default the volumes, images, logs and metrics directories sit beside the data directory, not inside it
+(`/var/lib/reliaburger/volumes` and so on). In the volumes directory are each volume's record, the copies a move
+still owes, move receipts, restore journals, snapshot records, and a standby's cuts with their receipts. None of it
+is behind the stamp today.
+
+**The change:** Bun writes and checks the same stamp in every directory it owns: data, volumes, images, logs and
+metrics. One mechanism, and the rule above then holds for all of them.
+
+The rules:
+
+1. **Checked before anything in the directory is read.** A stamp above this binary's range refuses the start, names
+   the directory and both levels, and changes nothing.
+2. **A directory with content and no stamp is accepted and stamped**, with a line in the log that names it, but
+   only when the data directory doesn't already list that directory (rule 4). That is the normal case the first
+   time: someone who starts a fresh 1.0 cluster leaves their 0.4 volumes where they are, and a refusal would look
+   like lost data. From 1.0.0 on every directory has one.
+3. **Written before anything new is written there**, and raised together with the data directory's. The data
+   directory's stamp goes last. If the power goes in between, some directories say the new level and the data
+   directory the old one; the next start raises the rest, and an older binary started at that moment refuses at the
+   first directory it meets with the higher stamp. No order leaves a directory with new content and an old stamp.
+4. **A mount that isn't there is not an empty directory.** The data directory's stamp lists the directories that
+   were stamped with it. If a listed one is missing, or is there without a stamp, at a later start, this isn't a
+   first start: Bun refuses, names the path, and creates nothing. Only a first start, with no list yet, creates
+   directories. The list is a stored field, so it has to be in by 24 January.
+5. **The stamp names the cluster, as information only.** When Bun adopts a directory whose stamp names another
+   cluster, it logs it and `relish wtf` reports it. It doesn't refuse. Today a node with a fresh data directory
+   adopts the volumes it finds by namespace, app and mount path, and nothing records where they came from. Whether
+   adopting should ever be refused is a later decision; with the cluster in the stamp it needs no format change.
+
+**Files that still need their own number,** because no stamp is in front of them:
+
+- the upgrade marker, the boot pointer and `os-update.json`: Bun reads them before the data directory's check, or
+  while it reverts, and two releases read and write them by construction (#3491, #3492: a floor, and a command that
+  sets an unreadable one aside);
+- what lives in `/etc/reliaburger` or a separate identity directory: the identity bundle (it has a number and a
+  layout marker, both checked), the council's roster files (a wrapper with a number, with the Raft id change), and
+  `security-bootstrap.json` (gets a number);
+- the signature beside a binary: present but unreadable must refuse a rollback, which it doesn't today;
+- `recovery-fence.json`: inside the data directory, but it stays strict with its own number, because a field its
+  reader doesn't know may be the reason the node mustn't start. It's the one exception to "no number inside a
+  stamped directory".
+
+**What proves the rule is kept:** one saved example of every file in every stamped directory, with the fixtures
+below. A changed shape without a new level fails the build. That covers the binary files with no header too (a task
+array's results and output segments).
+
+**Not in 1.0:** the same floor for `history.jsonl`; `bun retire` and `bun cleanup`, which act on kernel records
+without checking any stamp; refusing to adopt another cluster's volumes.
+
+The maintainer agreed to three points of this on 2 January 2027: every directory Bun owns is stamped; content without
+a stamp is accepted and stamped; and adopting volumes that another cluster wrote stays allowed in 1.0 and is
+reported.
+
 ### Fixtures from every release
 
 At each release, the gate saves one real example of every family under
