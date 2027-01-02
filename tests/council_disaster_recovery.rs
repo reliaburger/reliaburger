@@ -20,6 +20,8 @@ use reliaburger::cluster::runtime::{
     spawn_council_reconciler_with_config, spawn_council_reconciler_with_pressure,
     spawn_disk_pressure_consumer,
 };
+use reliaburger::council::divergence::Divergence;
+use reliaburger::council::fence::FenceState;
 use reliaburger::council::log_store::MemLogStore;
 use reliaburger::council::network::InMemoryRaftNetworkFactory;
 use reliaburger::council::types::RaftRequest;
@@ -604,9 +606,10 @@ const FENCE_PORTS_PER_NODE: u16 = 4;
 /// Node slots across the fence tests: 0 to 2 for the split-brain test, 3
 /// to 5 for the regrowth test, 6 to 8 for the two-survivor test, 9 to 11
 /// for the slow-gossip test, and 12 to 14, 15 to 17, 18 to 20 and 21 to 24
-/// for the four wiped-voter tests, so their data directories stay apart
+/// for the four wiped-voter tests, and 25 to 27 and 28 to 30 for the two
+/// diverged-member experiments, so their data directories stay apart
 /// when `cargo test` runs them in one process.
-const FENCE_SLOTS: u16 = 25;
+const FENCE_SLOTS: u16 = 31;
 
 /// A fence test's leased ports, one four-port block per node slot. The test
 /// holds it until it ends, so no other fixture on the host binds a stopped
@@ -1538,12 +1541,27 @@ async fn a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accept
     //    cluster make of it: does L give the change up, do the nodes stay
     //    split, or does something stop? Reported every ten seconds for two
     //    minutes, not asserted: step 6 is the claim.
+    let returning = Instant::now();
     let l = FenceNode::start(&ports, l_slot, vec![ports.gossip(d_slot)]).await;
+    let serving = wait_until(Duration::from_secs(30), || {
+        fence_state(&l) != Some(FenceState::Probing)
+    })
+    .await;
+    eprintln!(
+        "probe: L serves Raft: {serving}, {:?} after its start began",
+        returning.elapsed()
+    );
+    let noticed = wait_until(Duration::from_secs(5), || diverged(&l).is_some()).await;
+    eprintln!(
+        "probe: L noticed: {noticed}, {:?} after its start began: {:?}",
+        returning.elapsed(),
+        fence_state(&l)
+    );
     let describe = |label: &str, node: &FenceNode, accepted: Option<String>| {
         let metrics = node.council.metrics().borrow().clone();
         format!(
             "{label}: state {:?}, leader {:?}, term {}, last log {:?}, applied {:?}, raft \
-             running {}, accepted change {accepted:?}",
+             running {}, fence {:?}, accepted change {accepted:?}",
             metrics.state,
             metrics.current_leader,
             metrics.current_term,
@@ -1553,6 +1571,7 @@ async fn a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accept
                 Ok(()) => "yes".to_string(),
                 Err(fatal) => format!("NO ({fatal})"),
             },
+            fence_state(node),
         )
     };
     eprintln!(
@@ -1609,6 +1628,197 @@ async fn a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accept
          committed: {})",
         after.is_some()
     );
+}
+
+fn fence_state(node: &FenceNode) -> Option<FenceState> {
+    node.council
+        .recovery_fence()
+        .map(|fence| fence.snapshot().state)
+}
+
+fn diverged(node: &FenceNode) -> Option<Divergence> {
+    match fence_state(node) {
+        Some(FenceState::Diverged(divergence)) => Some(divergence),
+        _ => None,
+    }
+}
+
+/// A council after the fault of the probe above: L and W accepted a change,
+/// W lost its data directory, and D and W elected a leader without the
+/// change and committed a write. L is stopped, its data intact.
+struct LostChange {
+    l_slot: usize,
+    w_slot: usize,
+    d_slot: usize,
+    w: FenceNode,
+    d: FenceNode,
+}
+
+fn forget_data_dir(slot: usize) {
+    let _ = std::fs::remove_dir_all(fence_data_dir(slot));
+    reliaburger::compatibility::ensure_state_compatible(&fence_data_dir(slot)).unwrap();
+}
+
+async fn council_that_lost_a_change(ports: &FencePorts, slots: [usize; 3]) -> LostChange {
+    let id =
+        |slot: usize| reliaburger::cluster::identity::raft_id_from_name(&format!("fence{slot}"));
+    slots.into_iter().for_each(forget_data_dir);
+    let mut nodes = BTreeMap::new();
+    for slot in slots {
+        let seeds = if slot == slots[0] {
+            Vec::new()
+        } else {
+            vec![ports.gossip(slots[0])]
+        };
+        nodes.insert(slot, FenceNode::start(ports, slot, seeds).await);
+    }
+    let everyone: BTreeSet<u64> = slots.into_iter().map(id).collect();
+    assert!(
+        wait_until(Duration::from_secs(60), || nodes
+            .values()
+            .all(|node| node.voters() == everyone))
+        .await,
+        "the council never grew to three voters"
+    );
+    let all: Vec<&FenceNode> = nodes.values().collect();
+    commit_on_any(&all, "before", Duration::from_secs(20))
+        .await
+        .expect("the healthy council never committed");
+    let leader = nodes[&slots[0]].council.metrics().borrow().current_leader;
+    let l_slot = slots
+        .into_iter()
+        .find(|slot| Some(id(*slot)) == leader)
+        .expect("one of the three leads");
+    let l = nodes.remove(&l_slot).unwrap();
+    let (d_slot, d) = nodes.pop_last().unwrap();
+    let (w_slot, w) = nodes.pop_last().unwrap();
+
+    d.stop().await;
+    commit_on_any(&[&l], "accepted", Duration::from_secs(20))
+        .await
+        .expect("L and W never accepted the change");
+    w.stop().await;
+    l.stop().await;
+    forget_data_dir(w_slot);
+    let d = FenceNode::start(ports, d_slot, vec![ports.gossip(l_slot)]).await;
+    let w = FenceNode::start(ports, w_slot, vec![ports.gossip(d_slot)]).await;
+    commit_on_any(&[&d, &w], "after", Duration::from_secs(60))
+        .await
+        .expect("D and W never led without the change, so there's nothing to notice");
+    LostChange {
+        l_slot,
+        w_slot,
+        d_slot,
+        w,
+        d,
+    }
+}
+
+async fn holds(node: &FenceNode, key: &str) -> bool {
+    node.council.desired_state().await.config.contains_key(key)
+}
+
+/// EXPERIMENT: the member that applied the lost change stops itself when it
+/// returns, stays stopped after a restart, and the other two carry on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "experiment beside the wiped-voter probes; run with make test-wiped-voter-probes"]
+async fn a_member_that_applied_a_replaced_change_stops_itself_and_stays_stopped() {
+    assert!(cluster_tests_enabled(), "set RELIABURGER_CLUSTER_TESTS=1");
+    let ports = FencePorts::lease();
+    let LostChange {
+        l_slot,
+        w_slot,
+        d_slot,
+        w,
+        d,
+    } = council_that_lost_a_change(&ports, [25, 26, 27]).await;
+
+    let started = Instant::now();
+    let l = FenceNode::start(&ports, l_slot, vec![ports.gossip(d_slot)]).await;
+    let noticed = wait_until(Duration::from_secs(60), || diverged(&l).is_some()).await;
+    eprintln!(
+        "experiment: L noticed {:?} after its start: {:?}",
+        started.elapsed(),
+        fence_state(&l)
+    );
+    assert!(noticed, "L never noticed");
+    assert!(l.council.desired_state_linearizable().await.is_err());
+    l.stop().await;
+
+    let l = FenceNode::start(&ports, l_slot, vec![ports.gossip(d_slot)]).await;
+    assert!(diverged(&l).is_some(), "the restart forgot it");
+    assert!(
+        commit_on_any(&[&d, &w], "without-l", Duration::from_secs(30))
+            .await
+            .is_some(),
+        "D and W stopped as well"
+    );
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!holds(&l, "without-l").await, "L still replicates");
+    assert!(
+        holds(&l, "accepted").await,
+        "L's copy of the change is gone"
+    );
+    assert_eq!((diverged(&d), diverged(&w)), (None, None));
+    for node in [l, d, w] {
+        node.stop().await;
+    }
+    for slot in [l_slot, w_slot, d_slot] {
+        let _ = std::fs::remove_dir_all(fence_data_dir(slot));
+    }
+}
+
+/// EXPERIMENT: the other way round. W loses its data a second time and
+/// meets L first, so L leads, with the change. Now D is the member that
+/// applied something else, and only D may stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "experiment beside the wiped-voter probes; run with make test-wiped-voter-probes"]
+async fn when_the_member_with_the_change_leads_only_the_other_one_stops() {
+    assert!(cluster_tests_enabled(), "set RELIABURGER_CLUSTER_TESTS=1");
+    let ports = FencePorts::lease();
+    let LostChange {
+        l_slot,
+        w_slot,
+        d_slot,
+        w,
+        d,
+    } = council_that_lost_a_change(&ports, [28, 29, 30]).await;
+    w.stop().await;
+    d.stop().await;
+    forget_data_dir(w_slot);
+
+    let l = FenceNode::start(&ports, l_slot, vec![ports.gossip(w_slot)]).await;
+    let w = FenceNode::start(&ports, w_slot, vec![ports.gossip(l_slot)]).await;
+    assert!(
+        commit_on_any(&[&l, &w], "l-and-w", Duration::from_secs(60))
+            .await
+            .is_some(),
+        "L and W never led"
+    );
+    assert!(holds(&w, "accepted").await, "W leads without the change");
+
+    let started = Instant::now();
+    let d = FenceNode::start(&ports, d_slot, vec![ports.gossip(l_slot)]).await;
+    let noticed = wait_until(Duration::from_secs(60), || diverged(&d).is_some()).await;
+    eprintln!(
+        "experiment: D noticed {:?} after its start: {:?}",
+        started.elapsed(),
+        fence_state(&d)
+    );
+    assert!(noticed, "D never noticed");
+    assert!(
+        commit_on_any(&[&l, &w], "without-d", Duration::from_secs(30))
+            .await
+            .is_some(),
+        "L and W stopped as well"
+    );
+    assert_eq!((diverged(&l), diverged(&w)), (None, None));
+    for node in [l, d, w] {
+        node.stop().await;
+    }
+    for slot in [l_slot, w_slot, d_slot] {
+        let _ = std::fs::remove_dir_all(fence_data_dir(slot));
+    }
 }
 
 /// PROBE, the other half: the leader stays up while a voter loses its data
