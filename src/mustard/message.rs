@@ -443,7 +443,8 @@ pub struct DirectoryExtension {
     /// Whether `[ingress]` is enabled in the stamping node's config now. It
     /// says nothing about whether the node has served a request. Per-app
     /// request counts stay on the node that served them, so a query for them
-    /// asks only the nodes that say yes here, or haven't been heard.
+    /// asks only the nodes that say yes here, or haven't been heard. The
+    /// extension HMAC covers it, though it comes after `hmac`.
     pub ingress: bool,
 }
 
@@ -1278,6 +1279,32 @@ mod tests {
         let mut tampered = signed.clone();
         tampered.disk_pressured = true;
         assert!(!tampered.verify_hmac(&key, &canonical));
+    }
+
+    /// The field comes after `hmac`, and the HMAC still covers it: it's over
+    /// the whole extension with only `hmac` zeroed.
+    #[test]
+    fn a_flipped_ingress_bit_in_a_signed_datagram_fails_verification() {
+        let key = crate::sesame::mtls::gossip_hmac::derive_gossip_key(&[3u8; 32]);
+        for ingress in [true, false] {
+            let mut msg = a_message().signed(&key).unwrap();
+            let canonical = msg.canonical_bytes().unwrap();
+            let ext = DirectoryExtension {
+                ingress,
+                ..an_extension()
+            };
+            msg.extension = Some(ext.signed(&key, &canonical).unwrap());
+            let mut datagram = encode_datagram(&msg).unwrap();
+            let received = decode_datagram(&datagram).unwrap().extension.unwrap();
+            assert_eq!(received.ingress, ingress);
+            assert!(received.verify_hmac(&key, &canonical));
+
+            // It's the datagram's last byte.
+            *datagram.last_mut().unwrap() ^= 1;
+            let flipped = decode_datagram(&datagram).unwrap().extension.unwrap();
+            assert_eq!(flipped.ingress, !ingress);
+            assert!(!flipped.verify_hmac(&key, &canonical));
+        }
     }
 
     #[test]
