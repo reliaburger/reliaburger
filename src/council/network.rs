@@ -983,10 +983,22 @@ async fn handle_raft_frame<S: AsyncWrite + Unpin>(
                 _ => return false,
             }
         }
-        RaftRpc::Vote(req) => match raft.vote(req).await {
-            Ok(resp) => RaftRpcResponse::Vote(resp),
-            Err(_) => return false,
-        },
+        RaftRpc::Vote(req) => {
+            if let Some(found) = super::divergence::check_candidate(raft, &req).await {
+                crate::diag!(
+                    "raft: no vote for {}: its log ends at {}, which contradicts the entry this \
+                     node committed, {}",
+                    req.vote,
+                    found.theirs,
+                    found.ours
+                );
+                return false;
+            }
+            match raft.vote(req).await {
+                Ok(resp) => RaftRpcResponse::Vote(resp),
+                Err(_) => return false,
+            }
+        }
         RaftRpc::InstallSnapshot(req) => {
             if let Some(divergence) = super::divergence::check_snapshot(raft, &req).await {
                 return refuse_diverged(stream, fence, divergence).await;

@@ -21,7 +21,7 @@
 //! second rule sees it; otherwise the leader has to send or name `c`'s
 //! index on the way there, and the first rule does.
 
-use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest};
+use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest, VoteRequest};
 use openraft::{LogId, Raft, Vote};
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +86,24 @@ pub async fn check_snapshot(
 ) -> Option<Divergence> {
     let committed = committed_under(raft, request.vote).await?;
     conflict(committed, request.meta.last_log_id)
+}
+
+/// Whether a candidate's last log id contradicts what this member committed.
+/// Such a candidate mustn't win, or it would fence every member that holds
+/// what it lacks, a majority perhaps.
+///
+/// Only an id *after* ours at our index or below counts. An older one there
+/// is ordinary: a deposed leader campaigning on an entry that lost. And it
+/// says nothing about who is right, so this member refuses its vote and
+/// carries on. A candidate whose log reaches past our commit point shows
+/// nothing here, and can still win.
+pub async fn check_candidate(
+    raft: &Raft<TypeConfig>,
+    request: &VoteRequest<u64>,
+) -> Option<Divergence> {
+    let theirs = request.last_log_id?;
+    let ours = raft.with_raft_state(|state| state.committed).await.ok()??;
+    (theirs.index <= ours.index && theirs > ours).then_some(Divergence { ours, theirs })
 }
 
 /// This member's committed log id, if Raft would accept a message sent under
@@ -485,6 +503,37 @@ mod tests {
         member.applied(7).await;
         assert!(!member.fence.is_fenced());
         assert_eq!(member.value("at-5").await.as_deref(), Some("ours"));
+        member.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_candidate_that_contradicts_our_log_gets_no_vote() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = member_that_applied(dir.path(), 5, &[1, 2, 3]).await;
+        let raft = member.node.raft();
+        let verdict = |last| async move {
+            let request = VoteRequest::new(Vote::new(3, 3), Some(last));
+            check_candidate(raft, &request).await.is_some()
+        };
+        assert!(
+            verdict(id(2, 3, 5)).await,
+            "another entry at our last index"
+        );
+        assert!(verdict(id(2, 3, 4)).await, "a newer leader's shorter log");
+        assert!(!verdict(id(2, 3, 6)).await, "a longer log shows nothing");
+        assert!(!verdict(id(1, 1, 5)).await, "our own log");
+        assert!(!verdict(id(0, 3, 5)).await, "a deposed leader's leftover");
+
+        let mut candidate = member.leader(3).await;
+        let request = VoteRequest::new(Vote::new(3, 3), Some(id(2, 3, 5)));
+        let answer = candidate
+            .vote(request, RPCOption::new(Duration::from_secs(10)))
+            .await;
+        assert!(answer.is_err(), "{answer:?}");
+        assert!(
+            !member.fence.is_fenced(),
+            "a candidate proves nothing about us"
+        );
         member.stop().await;
     }
 
