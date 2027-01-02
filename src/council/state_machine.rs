@@ -20003,6 +20003,7 @@ mod tests {
                 1,
                 std::time::Instant::now(),
                 self.plan().home_problems,
+                None,
             );
             let mut known = crate::bun::api::LeaderKnowledge::default();
             known.look_at_homes = Some(std::sync::Arc::new(look));

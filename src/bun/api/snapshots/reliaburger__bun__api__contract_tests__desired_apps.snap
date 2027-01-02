@@ -30,6 +30,7 @@ expression: rows
       "node": "node-2",
       "code": "cordoned",
       "message": "it is cordoned",
+      "for_secs": 0,
       "more": 0
     },
     "volume_homes": [

@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bun::agent::{AgentCommand, ApplyEvent};
 use crate::cluster::applied::{AppliedMap, AssignmentState};
-use crate::cluster::home_problem::{self, HomeProblem, HomeProblemCode, HomeProblems};
+use crate::cluster::home_problem::{self, HomeProblemCode, HomeProblems};
 use crate::config::app::AppSpec;
 use crate::config::{Config, Replicas};
 use crate::council::node::CouncilNode;
@@ -812,7 +812,7 @@ pub fn spawn_leader_scheduler(
                     drain_moves,
                     cordoned_out,
                     deferred,
-                    mut home_problems,
+                    home_problems,
                 } = plan_pass(
                     &mut cache,
                     &desired,
@@ -876,19 +876,19 @@ pub fn spawn_leader_scheduler(
                 // What the pass found wrong with volume homes stays in this
                 // leader's memory, for `GET /v1/diagnostics/apps` (#3485). It
                 // writes nothing: a pass that only waits commits no entry.
-                let unheard_secs = drain_view.labels_unheard_secs().await;
-                home_problem::fill_unheard_secs(&mut home_problems, &unheard_secs);
-                let previous = council.last_look_at_homes();
-                for line in home_problem::news(previous.as_deref(), &home_problems) {
-                    crate::diag!("scheduler: {line}");
-                }
                 // `reports` was checked against the current term above.
                 if let Some(term) = reports.leadership_epoch {
-                    council.keep_look_at_homes(home_problem::LastLook::new(
+                    let before = council.last_look_at_homes();
+                    let look = home_problem::LastLook::new(
                         term,
                         looked_at,
                         home_problems,
-                    ));
+                        before.as_deref(),
+                    );
+                    for line in look.news(before.as_deref()) {
+                        crate::diag!("scheduler: {line}");
+                    }
+                    council.keep_look_at_homes(look);
                 }
 
                 // A pass owns one original revision, even if unrelated entries
@@ -1931,20 +1931,6 @@ impl DrainView {
         let _ = self.0.set(DrainViewParts { known, task_arrays });
     }
 
-    /// The live members whose labels this node hasn't heard, each with how
-    /// many seconds ago it learned they're in the cluster
-    /// ([`KnownMembers::labels_unheard_secs`](crate::bun::api::KnownMembers::labels_unheard_secs)).
-    /// Empty until the view is set.
-    async fn labels_unheard_secs(&self) -> HashMap<NodeId, u64> {
-        match self.0.get() {
-            Some(parts) => {
-                let now = std::time::Instant::now();
-                parts.known.labels_unheard_secs(now).await
-            }
-            None => HashMap::new(),
-        }
-    }
-
     /// What `node` itself last said it runs, built by the same
     /// [`crate::cluster::drain::node_activity`] the drain's API route uses,
     /// so the timeline and `relish drain status` can't disagree about when
@@ -2381,7 +2367,7 @@ pub fn plan_pass(
         };
         if converged {
             if judged {
-                home_problems.insert(app_id.clone(), HomeProblem::first_of(&gone));
+                home_problems.insert(app_id.clone(), gone);
             }
             continue;
         }
@@ -2442,9 +2428,9 @@ pub fn plan_pass(
                 {
                     problems.extend(waits);
                 }
-                home_problems.insert(app_id.clone(), HomeProblem::first_of(&problems));
+                home_problems.insert(app_id.clone(), problems);
             } else if judged {
-                home_problems.insert(app_id.clone(), HomeProblem::first_of(&gone));
+                home_problems.insert(app_id.clone(), gone);
             }
             continue;
         }
@@ -2537,7 +2523,7 @@ pub fn plan_pass(
             }
         }
         if judged {
-            home_problems.insert(app_id.clone(), HomeProblem::first_of(&gone));
+            home_problems.insert(app_id.clone(), gone.clone());
         }
         let mut from_home: Vec<crate::meat::types::Placement> = Vec::new();
         if let Replicas::Fixed(_) = effective_spec.replicas {
@@ -2565,7 +2551,7 @@ pub fn plan_pass(
                     HomeOutcome::Wait(waits) => {
                         let mut problems = gone;
                         problems.extend(waits);
-                        home_problems.insert(app_id.clone(), HomeProblem::first_of(&problems));
+                        home_problems.insert(app_id.clone(), problems);
                         continue;
                     }
                 }
@@ -6232,6 +6218,7 @@ async fn deploy_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::home_problem::HomeProblem;
 
     /// #2114: a node's share says the app is standby-protected (its replica
     /// starts under the writer lease), so declaring or removing a standby
@@ -14196,7 +14183,14 @@ image = "web:v1"
     /// What a pass finds wrong with the homes of `db`, or `None` when it
     /// judged them and nothing was.
     fn problem_in(plan: &PassPlan) -> Option<HomeProblem> {
-        plan.home_problems[&AppId::new("db", "default")].clone()
+        let look = home_problem::LastLook::new(
+            1,
+            std::time::Instant::now(),
+            plan.home_problems.clone(),
+            None,
+        );
+        look.problem(&AppId::new("db", "default"))
+            .expect("the pass judged db")
     }
 
     /// A pass over `db`, whose homes are `homes` by ordinal and whose first

@@ -1051,8 +1051,15 @@ async fn the_leader_answers_about_volume_homes_from_a_recent_pass_of_its_own_ter
     let app = setup.router().await;
     let problem = HomeProblem::new(0, "peer", HomeProblemCode::Cordoned);
     let look = |term, at| {
-        let found = [(AppId::new("db", "default"), Some(problem.clone()))];
-        council.keep_look_at_homes(LastLook::new(term, at, found.into()));
+        let home = (
+            problem.replica,
+            (
+                crate::meat::NodeId::new(&problem.node),
+                problem.code.clone(),
+            ),
+        );
+        let found = [(AppId::new("db", "default"), [home].into())];
+        council.keep_look_at_homes(LastLook::new(term, at, found.into(), None));
     };
     let term = council.current_term();
     let now = std::time::Instant::now();
@@ -1161,9 +1168,7 @@ async fn a_pass_that_only_finds_a_wait_is_answered_and_commits_nothing() {
     let app = setup.router().await;
     let waits = |answer: &VolumeHomeProblem| {
         answer.problem().is_some_and(|problem| {
-            problem.node == "peer"
-                && problem.code == HomeProblemCode::LabelsUnheard
-                && problem.for_secs.is_some()
+            problem.node == "peer" && problem.code == HomeProblemCode::LabelsUnheard
         })
     };
     // A hang guard only: the loop looks within a tick or two.
@@ -1189,7 +1194,10 @@ async fn a_pass_that_only_finds_a_wait_is_answered_and_commits_nothing() {
         .expect("the loop stopped looking once nothing changed");
     }
     assert!(!Arc::ptr_eq(&first, &council.last_look_at_homes().unwrap()));
-    assert!(waits(&volume_home_problem(app).await));
+    // And it has counted since: one pass follows the last by two seconds.
+    let answer = volume_home_problem(app).await;
+    assert!(waits(&answer));
+    assert!(answer.problem().unwrap().for_secs >= 2, "{answer:?}");
     assert_eq!(council.metrics().borrow().last_log_index, committed);
     shutdown.cancel();
 }

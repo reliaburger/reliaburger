@@ -209,6 +209,7 @@ node. `volume_home_problem` says why it waits:
   "node": "node-2",
   "code": "cordoned",
   "message": "it is cordoned",
+  "for_secs": 42,
   "more": 0
 }
 ```
@@ -233,7 +234,7 @@ don't let one app's new word stop you from reading the other apps.
 | `code` | The node |
 |--------|----------|
 | `away` | is out of the cluster: down, restarting or unreachable |
-| `labels_unheard` | is back, but hasn't said yet which labels it has, and the app requires one; `for_secs` says for how long |
+| `labels_unheard` | is back, but hasn't said yet which labels it has, and the app requires one |
 | `labels_differ` | doesn't have a label the app requires |
 | `unreported` | hasn't sent this leader a fresh report |
 | `not_ready` | says it isn't ready, or can't run the app |
@@ -247,6 +248,12 @@ NODE, which holds its volume:".
 `replica` is the number of the replica whose volume it is. When several of an
 app's homes have a problem, you get the one with the lowest number, and `more`
 counts the others.
+
+`for_secs` is how many seconds this leader has seen the problem for: the same
+`code`, on the same node, for the same replica. Read it as "at least". A new
+leader starts again at 0, because it can't know what the last one saw. With
+`labels_unheard`, `unreported` and `not_ready` it tells you whether to worry:
+those normally end within seconds, and after a minute something is wrong.
 
 A problem doesn't mean that no replica runs: compare `scheduled_replicas` with
 `desired_replicas`. With `away`, they can even be equal, because the app stays

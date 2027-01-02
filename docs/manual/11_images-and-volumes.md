@@ -708,7 +708,7 @@ those first, and move it once it runs.
 A node that comes back is listed before it has said which labels it has. For
 those few seconds an app that requires a label waits for it too, and
 `relish inspect` says `Waiting: for node-2, which holds its volume: it hasn't
-said yet which labels it has (3 s so far)`. `relish wtf` reports `volume-home-unheard`,
+said yet which labels it has (for at least 3s)`. `relish wtf` reports `volume-home-unheard`,
 a warning that turns critical after a minute, because by then the node's own
 gossip (UDP, port 9443) isn't reaching the leader.
 

@@ -1361,14 +1361,14 @@ mod tests {
     fn instances_name_a_volume_app_waiting_for_its_homes_labels() {
         let waiting = DesiredAppEvidence {
             volume_home_problem: VolumeHomeProblem::Problem(HomeProblem {
-                for_secs: Some(4),
+                for_secs: 4,
                 ..HomeProblem::new(0, "node-2", HomeProblemCode::LabelsUnheard)
             }),
             ..evidence("db", 1)
         };
         let waiting = std::slice::from_ref(&waiting);
         let output = render_instances(&[], waiting, &Instances::default());
-        let why = "waits for node-2, which holds its volume: it hasn't said yet which labels it has (4 s so far)";
+        let why = "waits for node-2, which holds its volume: it hasn't said yet which labels it has (for at least 4s)";
         assert_eq!(
             output,
             format!("no instances\n\ndb (namespace prod) {why}\n")

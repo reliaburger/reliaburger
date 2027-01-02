@@ -10144,7 +10144,17 @@ fn council_app_evidence_carries_what_the_last_pass_found_about_a_volume_home() {
         known.look_at_homes = Some(Arc::new(LastLook::new(
             1,
             std::time::Instant::now(),
-            found.into_iter().map(|found| (db.clone(), found)).collect(),
+            found
+                .into_iter()
+                .map(|found| {
+                    let homes = found.map(|problem| {
+                        let node = crate::meat::NodeId::new(&problem.node);
+                        (problem.replica, (node, problem.code))
+                    });
+                    (db.clone(), homes.into_iter().collect())
+                })
+                .collect(),
+            None,
         )));
         council_app_evidence(desired, None, &known)[0]
             .volume_home_problem

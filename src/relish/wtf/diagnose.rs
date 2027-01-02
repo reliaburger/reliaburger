@@ -2198,7 +2198,7 @@ fn home_problem_finding(
     match &problem.code {
         HomeProblemCode::Away => (true, volume_home_away_finding(app, problem, running)),
         HomeProblemCode::LabelsUnheard => (
-            problem.for_secs.unwrap_or(0) >= UNHEARD_LABELS_SECONDS,
+            problem.for_secs >= UNHEARD_LABELS_SECONDS,
             volume_home_unheard_finding(app, problem, running),
         ),
         HomeProblemCode::LabelsDiffer => (
@@ -2325,7 +2325,7 @@ fn volume_home_unheard_finding(
     running: u32,
 ) -> WtfFinding {
     let node = &home.node;
-    let for_secs = home.for_secs.unwrap_or(0);
+    let for_secs = home.for_secs;
     WtfFinding {
         id: "volume-home-unheard".to_string(),
         title: waiting_title(app, home, running),
@@ -11528,7 +11528,7 @@ pub(super) mod tests {
             app.placed = BTreeMap::new();
             app.running = BTreeMap::from([("node-2".to_string(), running)]);
             app.volume_home_problem = VolumeHomeProblem::Problem(HomeProblem {
-                for_secs: Some(for_secs),
+                for_secs,
                 ..HomeProblem::new(0, "node-2", HomeProblemCode::LabelsUnheard)
             });
             inputs.applications.replicas = available(vec![app]);
@@ -11541,7 +11541,7 @@ pub(super) mod tests {
         assert_eq!(
             finding.title,
             "app db/prod waits for node-2, which holds its volume: it hasn't said yet which \
-             labels it has (5 s so far) (0 of 1 replicas running)"
+             labels it has (for at least 5s) (0 of 1 replicas running)"
         );
         assert!(
             finding.suggestion.contains("wait"),
@@ -11557,7 +11557,11 @@ pub(super) mod tests {
 
         let report = report_after(60, 0);
         let finding = report.critical.iter().find(is_it).expect("critical");
-        assert!(finding.title.contains("60 s so far"), "{}", finding.title);
+        assert!(
+            finding.title.contains("for at least 1m"),
+            "{}",
+            finding.title
+        );
         assert!(finding.suggestion.contains("UDP"), "{}", finding.suggestion);
 
         let report = report_after(300, 1);

@@ -7,7 +7,7 @@
 //! `GET /v1/diagnostics/apps` reads it from there. Nothing is written to the
 //! council: a new leader finds the same out within seconds.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -20,9 +20,9 @@ use crate::meat::types::AppId;
 /// How old the leader's last look may be and still be believed.
 ///
 /// The leader plans a pass every two seconds (`RECONCILE_INTERVAL` in
-/// `orchestrate.rs`), whether or not anything changed, so on a healthy cluster, however quiet, the look
-/// is two seconds old plus the time one pass takes. Thirty seconds is
-/// fifteen passes missed in a row. It's also longer than a pass whose every
+/// `orchestrate.rs`), whether or not anything changed, so on a healthy
+/// cluster, however quiet, the look is two seconds old plus the time one
+/// pass takes. Thirty seconds is fifteen passes missed in a row. It's also longer than a pass whose every
 /// placement write runs into its five-second limit and is tried again, so a
 /// slow leader isn't taken for one whose loop has stopped.
 pub const MAX_AGE: Duration = Duration::from_secs(30);
@@ -64,10 +64,13 @@ pub struct HomeProblem {
     /// ". Only Reliaburger's own words, never an app's: a reader may print
     /// it as it is, and prints it for a `code` it doesn't know.
     pub message: String,
-    /// For [`HomeProblemCode::LabelsUnheard`], how many seconds the leader
-    /// has known the node is in the cluster without hearing its labels.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub for_secs: Option<u64>,
+    /// How many seconds this leader has seen this problem for, up to its
+    /// last look: the same `code`, at the same `node`, for the same
+    /// `replica` of the app, in every pass since. It's "at least": another
+    /// leader may have seen it before, and a new leader or term starts again
+    /// at 0, as does a pass that didn't judge the app or a gap between two
+    /// passes longer than [`MAX_AGE`].
+    pub for_secs: u64,
     /// How many more of the app's replicas have a home with a problem.
     pub more: u32,
 }
@@ -108,6 +111,19 @@ pub enum HomeProblemCode {
 }
 
 impl HomeProblemCode {
+    /// Whether the wait normally ends by itself within seconds: the node is
+    /// starting, or the leader is new. So how long it has lasted says whether
+    /// to worry. Every other code waits for somebody, or for work that ends
+    /// its own cordon.
+    pub fn usually_ends_by_itself(&self) -> bool {
+        match self {
+            Self::LabelsUnheard | Self::Unreported | Self::NotReady => true,
+            Self::Away | Self::LabelsDiffer | Self::Cordoned | Self::NoRoom | Self::Other(_) => {
+                false
+            }
+        }
+    }
+
     /// What [`HomeProblem::message`] says for this code.
     fn words(&self) -> String {
         match self {
@@ -136,41 +152,36 @@ impl HomeProblem {
             node: node.to_string(),
             message: code.words(),
             code,
-            for_secs: None,
+            for_secs: 0,
             more: 0,
         }
     }
 
-    /// The one a reader is told about: the lowest ordinal's, so every leader
-    /// answers the same from the same state, with a count of the others.
-    pub(crate) fn first_of(problems: &HomeProblems) -> Option<Self> {
-        let (replica, (node, code)) = problems.first_key_value()?;
-        Some(Self {
-            more: u32::try_from(problems.len() - 1).unwrap_or(u32::MAX),
-            ..Self::new(*replica, &node.0, code.clone())
-        })
-    }
-
     /// `waits for node-2, which holds its volume: it is cordoned`, as every
     /// reader says it. An app with more than one replica has the replica
-    /// named, and how many more wait.
+    /// named, and how many more wait. A wait that normally ends by itself
+    /// says how long it has lasted.
     pub fn describe(&self) -> String {
         let whose = if self.replica > 0 || self.more > 0 {
             format!("the volume of its replica {}", self.replica)
         } else {
             "its volume".to_string()
         };
-        let so_far = self
-            .for_secs
-            .map(|secs| format!(" ({secs} s so far)"))
-            .unwrap_or_default();
+        let lasted = if self.for_secs > 0 && self.code.usually_ends_by_itself() {
+            format!(
+                " (for at least {})",
+                crate::standby::evidence::short_duration(self.for_secs)
+            )
+        } else {
+            String::new()
+        };
         let more = match self.more {
             0 => String::new(),
             1 => ", and 1 more of its replicas waits too".to_string(),
             more => format!(", and {more} more of its replicas wait too"),
         };
         format!(
-            "waits for {}, which holds {whose}: {}{so_far}{more}",
+            "waits for {}, which holds {whose}: {}{lasted}{more}",
             self.node, self.message
         )
     }
@@ -202,37 +213,16 @@ impl VolumeHomeProblem {
     }
 }
 
-/// What a scheduling pass found about one app's homes: its first problem, or
-/// `None` when it judged them and nothing was wrong.
-pub(crate) type Judged = BTreeMap<AppId, Option<HomeProblem>>;
+/// What a scheduling pass found about the homes of each app it judged. An app
+/// with no problem has an empty entry; one it didn't reach has none.
+pub(crate) type Judged = BTreeMap<AppId, HomeProblems>;
 
-/// Say how long each node whose labels are unheard has been so, from
-/// `unheard`, the leader's own table of members.
-pub(crate) fn fill_unheard_secs(judged: &mut Judged, unheard: &HashMap<NodeId, u64>) {
-    for problem in judged.values_mut().flatten() {
-        if problem.code == HomeProblemCode::LabelsUnheard {
-            problem.for_secs = unheard.get(&NodeId::new(&problem.node)).copied();
-        }
-    }
-}
-
-/// A line for the leader's log for each app whose problem is new or has
-/// changed since `before`: the pass runs every two seconds, and a wait can
-/// last for days.
-pub(crate) fn news(before: Option<&LastLook>, now: &Judged) -> Vec<String> {
-    let told = |app: &AppId, problem: &HomeProblem| {
-        before
-            .and_then(|look| look.apps.get(app)?.as_ref())
-            .is_some_and(|known| {
-                (known.replica, &known.node, &known.code, known.more)
-                    == (problem.replica, &problem.node, &problem.code, problem.more)
-            })
-    };
-    now.iter()
-        .filter_map(|(app, problem)| Some((app, problem.as_ref()?)))
-        .filter(|(app, problem)| !told(app, problem))
-        .map(|(app, problem)| format!("{app} {}", problem.describe()))
-        .collect()
+/// A problem at one home, and when this leader first saw it.
+#[derive(Debug, Clone)]
+struct Seen {
+    node: NodeId,
+    code: HomeProblemCode,
+    since: Instant,
 }
 
 /// What the leader's last scheduling pass found, kept in its memory only.
@@ -243,20 +233,84 @@ pub struct LastLook {
     term: u64,
     /// When the pass was made.
     at: Instant,
-    /// Every app with a managed volume that the pass judged. One it didn't
-    /// reach isn't here.
-    apps: Judged,
+    /// Every app with a managed volume that the pass judged, with its
+    /// problems by the replica's ordinal. One it didn't reach isn't here.
+    apps: BTreeMap<AppId, BTreeMap<u32, Seen>>,
 }
 
 impl LastLook {
-    /// What the pass of `term` found at `at`.
-    pub(crate) fn new(term: u64, at: Instant, apps: Judged) -> Self {
+    /// What the pass of `term` found at `at`. A problem that `before`, the
+    /// look this one replaces, had as well keeps the time it was first seen:
+    /// the same app, replica, node and code. A `before` of another term, or
+    /// one too old to answer from, says nothing about the time in between,
+    /// so every problem counts from now.
+    pub(crate) fn new(term: u64, at: Instant, judged: Judged, before: Option<&Self>) -> Self {
+        let before = before.filter(|look| look.holds(term, at));
+        let apps = judged
+            .into_iter()
+            .map(|(app, problems)| {
+                let known = before.and_then(|look| look.apps.get(&app));
+                let seen = problems
+                    .into_iter()
+                    .map(|(replica, (node, code))| {
+                        let since = known
+                            .and_then(|known| known.get(&replica))
+                            .filter(|seen| seen.node == node && seen.code == code)
+                            .map_or(at, |seen| seen.since);
+                        (replica, Seen { node, code, since })
+                    })
+                    .collect();
+                (app, seen)
+            })
+            .collect();
         Self { term, at, apps }
     }
 
     /// Whether a leader of `term` may still answer from it at `now`.
     pub(crate) fn holds(&self, term: u64, now: Instant) -> bool {
         self.term == term && now.saturating_duration_since(self.at) <= MAX_AGE
+    }
+
+    /// The problem a reader is told about for `app`: the lowest ordinal's, so
+    /// every leader answers the same from the same state, with a count of the
+    /// others. `Some(None)` when nothing was wrong, and `None` when the pass
+    /// didn't judge the app.
+    pub(crate) fn problem(&self, app: &AppId) -> Option<Option<HomeProblem>> {
+        let problems = self.apps.get(app)?;
+        Some(
+            problems
+                .first_key_value()
+                .map(|(replica, seen)| HomeProblem {
+                    for_secs: self.at.saturating_duration_since(seen.since).as_secs(),
+                    more: u32::try_from(problems.len() - 1).unwrap_or(u32::MAX),
+                    ..HomeProblem::new(*replica, &seen.node.0, seen.code.clone())
+                }),
+        )
+    }
+
+    /// A line for the leader's log for each app whose problem is new or has
+    /// changed since `before`: the pass runs every two seconds, and a wait
+    /// can last for days.
+    pub(crate) fn news(&self, before: Option<&Self>) -> Vec<String> {
+        let told = |app: &AppId, problem: &HomeProblem| {
+            before
+                .and_then(|look| look.problem(app)?)
+                .is_some_and(|known| {
+                    (known.replica, known.node, known.code, known.more)
+                        == (
+                            problem.replica,
+                            problem.node.clone(),
+                            problem.code.clone(),
+                            problem.more,
+                        )
+                })
+        };
+        self.apps
+            .keys()
+            .filter_map(|app| Some((app, self.problem(app)??)))
+            .filter(|(app, problem)| !told(app, problem))
+            .map(|(app, problem)| format!("{app} {}", problem.describe()))
+            .collect()
     }
 }
 
@@ -272,7 +326,7 @@ pub(crate) fn answer(
     if homes.is_empty() || desired.stopped_apps.contains(app) {
         return VolumeHomeProblem::None;
     }
-    match look.and_then(|look| look.apps.get(app)) {
+    match look.and_then(|look| look.problem(app)) {
         Some(None) => VolumeHomeProblem::None,
         // The home has changed since: a move, a failover or a decommission.
         Some(Some(problem))
@@ -280,7 +334,7 @@ pub(crate) fn answer(
                 .get(&problem.replica)
                 .is_some_and(|node| node.0 == problem.node) =>
         {
-            VolumeHomeProblem::Problem(problem.clone())
+            VolumeHomeProblem::Problem(problem)
         }
         Some(Some(_)) | None => VolumeHomeProblem::Unknown,
     }
@@ -312,7 +366,7 @@ mod tests {
     fn cordoned() -> serde_json::Value {
         serde_json::json!({
             "status": "problem", "replica": 0, "node": "node-2",
-            "code": "cordoned", "message": "it is cordoned", "more": 0,
+            "code": "cordoned", "message": "it is cordoned", "for_secs": 0, "more": 0,
         })
     }
 
@@ -393,8 +447,11 @@ mod tests {
     #[test]
     fn the_message_holds_only_our_own_words_and_the_nodes_name() {
         for (code, _) in CODES {
-            let first = HomeProblems::from([(0, (NodeId::new("node-2"), code.clone()))]);
-            let problem = HomeProblem::first_of(&first).unwrap();
+            let app = AppId::new("db", "prod");
+            let found = HomeProblems::from([(0, (NodeId::new("node-2"), code.clone()))]);
+            let judged = Judged::from([(app.clone(), found)]);
+            let look = LastLook::new(1, Instant::now(), judged, None);
+            let problem = look.problem(&app).unwrap().unwrap();
             assert!(!problem.message.contains("node-2"));
             assert!(
                 problem
@@ -423,21 +480,21 @@ mod tests {
             ..HomeProblem::new(replica, "node-2", HomeProblemCode::LabelsUnheard)
         };
         let all = [
-            problem(0, 0, Some(75)),
-            problem(1, 0, None),
-            problem(0, 1, Some(4)),
-            problem(1, 2, None),
+            problem(0, 0, 75),
+            problem(1, 0, 0),
+            problem(0, 1, 4),
+            problem(1, 2, 0),
         ]
         .map(|problem| problem.describe());
         assert_eq!(
             all,
             [
                 "waits for node-2, which holds its volume: it hasn't said yet which labels it has \
-                 (75 s so far)",
+                 (for at least 1m 15s)",
                 "waits for node-2, which holds the volume of its replica 1: it hasn't said yet \
                  which labels it has",
                 "waits for node-2, which holds the volume of its replica 0: it hasn't said yet \
-                 which labels it has (4 s so far), and 1 more of its replicas waits too",
+                 which labels it has (for at least 4s), and 1 more of its replicas waits too",
                 "waits for node-2, which holds the volume of its replica 1: it hasn't said yet \
                  which labels it has, and 2 more of its replicas wait too",
             ]
@@ -464,7 +521,7 @@ mod tests {
     #[test]
     fn a_look_holds_for_its_own_term_until_it_is_too_old() {
         let at = Instant::now();
-        let look = LastLook::new(4, at, Judged::new());
+        let look = LastLook::new(4, at, Judged::new(), None);
         assert!(look.holds(4, at));
         assert!(look.holds(4, at + MAX_AGE));
         assert!(!look.holds(4, at + MAX_AGE + Duration::from_secs(1)));
@@ -472,31 +529,124 @@ mod tests {
         assert!(MAX_AGE >= super::super::orchestrate::RECONCILE_INTERVAL * 10);
     }
 
+    /// `code` at `node` for `replica`, as a pass finds it.
+    fn found(replica: u32, node: &str, code: HomeProblemCode) -> HomeProblems {
+        HomeProblems::from([(replica, (NodeId::new(node), code))])
+    }
+
+    /// `for_secs` is how long this leader has seen the same problem: the same
+    /// app, replica, node and code. Every code has it, and a pass that finds
+    /// the same again doesn't start it again.
+    #[test]
+    fn a_problem_counts_from_the_first_look_that_saw_it() {
+        let app = AppId::new("db", "prod");
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        for (code, _) in CODES {
+            let judged = || Judged::from([(app.clone(), found(0, "node-2", code.clone()))]);
+            let mut look = LastLook::new(1, start, judged(), None);
+            assert_eq!(look.problem(&app).unwrap().unwrap().for_secs, 0);
+            for pass in 1..=40 {
+                look = LastLook::new(1, at(pass * 2), judged(), Some(&look));
+            }
+            assert_eq!(
+                look.problem(&app).unwrap().unwrap().for_secs,
+                80,
+                "{code:?}"
+            );
+        }
+    }
+
+    /// Anything else is another problem, and counts from its own first look.
+    #[test]
+    fn another_replica_node_or_code_is_another_problem() {
+        let app = AppId::new("db", "prod");
+        let start = Instant::now();
+        let later = start + Duration::from_secs(20);
+        let first = Judged::from([(app.clone(), found(0, "node-2", HomeProblemCode::NotReady))]);
+        let look = LastLook::new(1, start, first, None);
+        for changed in [
+            found(1, "node-2", HomeProblemCode::NotReady),
+            found(0, "node-3", HomeProblemCode::NotReady),
+            found(0, "node-2", HomeProblemCode::Unreported),
+        ] {
+            let judged = Judged::from([(app.clone(), changed)]);
+            let next = LastLook::new(1, later, judged, Some(&look));
+            assert_eq!(next.problem(&app).unwrap().unwrap().for_secs, 0);
+        }
+
+        // The second home's problem keeps its own time while the first's is
+        // the one shown, and once it's the only one left.
+        let mut both = found(0, "node-2", HomeProblemCode::NotReady);
+        both.extend(found(1, "node-3", HomeProblemCode::Cordoned));
+        let look = LastLook::new(1, start, Judged::from([(app.clone(), both)]), None);
+        let left = Judged::from([(app.clone(), found(1, "node-3", HomeProblemCode::Cordoned))]);
+        let next = LastLook::new(1, later, left, Some(&look));
+        let problem = next.problem(&app).unwrap().unwrap();
+        assert_eq!((problem.replica, problem.for_secs), (1, 20));
+    }
+
+    /// A new leader hasn't seen what the last one did, and a leader that
+    /// didn't look can't say the problem was there all along.
+    #[test]
+    fn a_new_term_or_a_gap_starts_the_count_again() {
+        let app = AppId::new("db", "prod");
+        let start = Instant::now();
+        let judged = || Judged::from([(app.clone(), found(0, "node-2", HomeProblemCode::NoRoom))]);
+        let secs = |look: &LastLook| look.problem(&app).unwrap().unwrap().for_secs;
+        let look = LastLook::new(3, start, judged(), None);
+
+        let soon = start + Duration::from_secs(10);
+        assert_eq!(secs(&LastLook::new(3, soon, judged(), Some(&look))), 10);
+        assert_eq!(secs(&LastLook::new(4, soon, judged(), Some(&look))), 0);
+        let long_after = start + MAX_AGE + Duration::from_secs(1);
+        assert_eq!(
+            secs(&LastLook::new(3, long_after, judged(), Some(&look))),
+            0
+        );
+
+        // A pass that didn't judge the app, and one that found it well.
+        for between in [
+            Judged::new(),
+            Judged::from([(app.clone(), HomeProblems::new())]),
+        ] {
+            let gap = LastLook::new(3, soon, between, Some(&look));
+            let next = LastLook::new(3, soon, judged(), Some(&gap));
+            assert_eq!(secs(&next), 0);
+        }
+    }
+
     /// The leader's log gets a line when a problem is new or changes, not one
     /// every two seconds for as long as the app waits.
     #[test]
     fn a_problem_is_logged_when_it_changes_and_not_on_every_pass() {
         let app = AppId::new("db", "prod");
-        let found = |code, for_secs| {
-            let problem = HomeProblem {
-                for_secs,
-                ..HomeProblem::new(0, "node-2", code)
-            };
-            Judged::from([(app.clone(), Some(problem))])
+        let start = Instant::now();
+        let look = |secs, problems, before| {
+            let judged = Judged::from([(app.clone(), problems)]);
+            LastLook::new(1, start + Duration::from_secs(secs), judged, before)
         };
-        let unheard = found(HomeProblemCode::LabelsUnheard, Some(2));
-        assert_eq!(news(None, &unheard).len(), 1);
-        let look = LastLook::new(1, Instant::now(), unheard);
-        let later = found(HomeProblemCode::LabelsUnheard, Some(4));
-        assert!(news(Some(&look), &later).is_empty());
-        let differs = found(HomeProblemCode::LabelsDiffer, None);
+        let unheard = look(0, found(0, "node-2", HomeProblemCode::LabelsUnheard), None);
+        assert_eq!(unheard.news(None).len(), 1);
+        let later = look(
+            4,
+            found(0, "node-2", HomeProblemCode::LabelsUnheard),
+            Some(&unheard),
+        );
+        assert!(later.news(Some(&unheard)).is_empty());
+        let differs = look(
+            6,
+            found(0, "node-2", HomeProblemCode::LabelsDiffer),
+            Some(&later),
+        );
         assert_eq!(
-            news(Some(&look), &differs),
+            differs.news(Some(&later)),
             [format!(
                 "{app} waits for node-2, which holds its volume: it doesn't have the labels \
                  the app requires"
             )]
         );
-        assert!(news(Some(&look), &Judged::from([(app, None)])).is_empty());
+        let well = look(8, HomeProblems::new(), Some(&differs));
+        assert!(well.news(Some(&differs)).is_empty());
     }
 }

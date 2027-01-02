@@ -1266,7 +1266,7 @@ mod tests {
             resilience: None,
             desired: Ok(vec![DesiredAppEvidence {
                 volume_home_problem: VolumeHomeProblem::Problem(HomeProblem {
-                    for_secs: Some(4),
+                    for_secs: 4,
                     ..HomeProblem::new(0, "node-2", HomeProblemCode::LabelsUnheard)
                 }),
                 ..desired(1, &[])
@@ -1280,7 +1280,7 @@ mod tests {
         assert!(
             output.contains(
                 "  Waiting:   for node-2, which holds its volume: it hasn't said yet which labels \
-                 it has (4 s so far)\n"
+                 it has (for at least 4s)\n"
             ),
             "{output}"
         );
