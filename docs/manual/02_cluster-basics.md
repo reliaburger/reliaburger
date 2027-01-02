@@ -261,7 +261,11 @@ Under its old name it would still have a vote, but no memory of what the
 council had accepted, and an accepted change could be lost. Enrol it as a new
 node, under a new name. While most of the council is up, the leader gives the
 dead member's seat to a live node that has caught up, which can be this one.
-We haven't tested that replacement yet.
+That worked in our one trial, on three virtual machines.
+
+Without node certificates (`require_mtls = false`), give it a new address too:
+there the leader knows a member only by its address, and would take the new
+node for the old one. We haven't tried that.
 
 The old name is free to use again once its seat is gone. To check, ask the
 leader as in step 1 of [A node that lost its
