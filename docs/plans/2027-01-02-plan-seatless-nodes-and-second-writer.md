@@ -10,6 +10,20 @@ says that it can't show it. `bun cleanup --orphans` refuses and lists, if the
 maintainer agrees. If #3527's check doesn't work on a VM, the work on it stops
 there and reviewr hears about it.
 
+**Added the same day (reviewr), both small:**
+
+- **No answer that looks complete and isn't.** In 1.0 the metrics and the
+  dashboard pages of a node without a seat say what they leave out, and that a
+  council node can show it. The pages need one sentence each. The metrics answer
+  has a list of warnings already, but none that fits, so `QueryWarning` gets a
+  variant, `OnlyThisNode { node_id }`. `relish` reads that list, so it's a change
+  of an API answer and has to be in by 24 January.
+- **A restore and a move use #3527's check,** in the same pull request if each
+  needs only a call. By reading, they do: before the restore in
+  `src/bun/agent/commands.rs`, and in `source_refusal` and `target_refusal` in
+  `src/cluster/move_guard.rs`, which already refuse a move with a reason. A check
+  at the move's rename would be too late, because the copy has been made by then.
+
 Written by an AI agent (Claude) on 2 January 2027 by reading the code at
 0642854bf (0.4.3, frozen) and the unmerged 1.0 branches. Nothing was built or
 run for it. "By reading" means that no test has shown it yet.
