@@ -130,7 +130,8 @@ impl Stub {
             .route("/v1/apps/web/default/spec", get(spec))
             .route("/v1/status", get(empty))
             .route("/v1/diagnostics/apps", get(empty))
-            .route("/v1/diagnostics/rollouts", get(empty));
+            .route("/v1/diagnostics/rollouts", get(empty))
+            .route("/v1/resolve", get(empty));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

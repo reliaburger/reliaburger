@@ -14809,7 +14809,7 @@ async fn a_follower_asks_the_leader_for_a_namespace_key_it_lacks() {
 
 /// #2302: a 0.3.2 leader doesn't serve the rollouts read and answers 404.
 /// A follower passes the 404 on, saying why, so relish sees what it would
-/// see asking the old node itself, not a 503 that fails the whole look.
+/// see asking the old node itself.
 #[tokio::test]
 async fn a_follower_passes_on_its_leaders_rollouts_404() {
     let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);

@@ -1034,30 +1034,18 @@ its instances but doesn't show its routing in time does, because nothing
 says it routes yet; the line names it, `no routing answer from node-2`, and
 `routable` stays `null` until it answers. An instance on a node the app no
 longer runs on is on its way out, so the wait doesn't wait for a route to
-it. Through an entry node running 0.3.4 or older, which doesn't relay each node's routing, `--wait`
-goes by the running replicas alone and says so once:
+it.
 
-```text
-note: the cluster can't show each node's routing (it may run an older release); --wait doesn't wait for every node to route to the apps
-```
+`--wait` never guesses. In a cluster it says ready only once the leader has
+said that the new version finished rolling out. While nobody can say that,
+for example in the seconds of a leader change, it goes on waiting, and if the
+time runs out it prints the last error and exits 1.
 
-A cluster whose leader runs 0.3.2 or older, such as one halfway through
-`relish upgrade` (which upgrades the leader last), can't say whether a
-rollout finished. `--wait` then counts only the instances that run the image
-the file names, so the old version's instances don't make an update look
-ready, and prints a note once:
-
-```text
-note: the cluster can't report rollouts (it may run an older release); --wait counts only instances running the applied image
-```
-
-Where it can't tell the versions apart by image, for a process workload or
-an image a node pinned to its digest, it counts every running replica and
-warns once that it does:
-
-```text
-warning: the cluster can't report rollouts (it may run an older release), so --wait counts running replicas only
-```
+> **Changed in 0.4.4.** Up to 0.4.3, `--wait` went by the running instances
+> when it couldn't ask the leader. After an update that kept the image and
+> changed, say, only the environment, those could all be the old version's, so
+> it could say ready too early. It printed a `note:` or a `warning:` when it
+> did.
 
 #### A check that fails while you wait
 

@@ -2310,51 +2310,42 @@ old node itself. The spec read (#1322) had grown a sibling of
 `read_from_leader` for the same reason, which returns `Found(T)` or
 `Missing(body)` instead of folding a 404 into its error, and the rollouts
 handler uses it. And `observe` stopped trusting any one status: a rollouts
-read that fails for any reason is no rollouts read, never a failed look.
+read that failed for any reason became "no rollouts read", never a failed
+look. With no read, the wait counted the instances that ran the applied
+image, or every instance where the images couldn't be told apart, and printed
+a note about it on stderr.
 
-That left the second half of the same bug: with no rollouts read, an image
-update looked ready at once, because the old version's instances run every
-replica. The image is the one part of an update the instances report, so
-with no read the wait counts only the instances on the applied image. A node
-reports `nginx:1.27@sha256:…` when apply bound the tag to a digest, which
-still names the tag, but pinning can also replace the tag outright
-(`nginx@sha256:…`), and then which tag it was is lost. So the comparison
-answers in three ways, not two:
+That second half was a mistake. We found it by reading the code again while
+planning the torture tests for 1.0 (#3417). Think of an update that changes only an environment
+variable. The old instances run the very image the file names. One 503, in
+the second a new leader takes over, and the wait could count them, say ready
+and exit 0 with only the old version running. We'd turned "I don't know" into
+"yes", and the note on stderr didn't help a script that reads the exit code.
 
-```rust
-fn runs_image(applied: &str, running: &str) -> Option<bool> {
-```
-
-`Some(true)`, `Some(false)` or `None` for "can't tell". `on_applied_image`
-keeps an app's instances on the applied image, and gives up the moment one
-can't be told, with `?` on an `Option` inside a loop:
+The better fix was to delete code. A failed rollouts read is now a failed
+look like any other, so the wait goes on and the next look usually works. The
+comparison by image, its three notices and the callback that carried them are
+gone. `observe` became shorter as well:
 
 ```rust
-for row in own {
-    if runs_image(applied, row.instance.image.as_deref()?)? {
-        current.push(*row);
-    }
-}
+let (nodes, desired, instances, rollouts, routing) = tokio::try_join!(
+    client.nodes(),
+    client.desired_apps(),
+    apps_cmd::collect_instances(client),
+    client.rollouts(),
+    collect_routing(client)
+)?;
 ```
 
-In a function that returns `Option`, `?` on a `None` returns `None` from
-the whole function, as it returns the error from one that returns `Result`.
-So an instance with no reported image, or one that can't be compared, ends
-the filtering, and the wait falls back to counting every running replica, as
-it does for a process workload with no image at all. That fallback can say
-ready early, so it's never silent: `wait_until_ready` takes a second
-callback that hears a note, or a warning when it fell back, once per wait:
+`tokio::join!` runs its futures side by side and hands back each one's
+`Result`. `tokio::try_join!` gives the values themselves, or the first error
+as soon as there is one, and drops the futures that are still running.
 
-```rust
-match rollouts_notice(targets, &observation) {
-    Some(told @ RolloutsNotice::ByImage(_)) if !noted => {
-```
-
-`told @ pattern` binds the whole value to `told` when it matches the
-pattern, so the arm can hand the notice on without rebuilding it, and the
-`if` guard means the arm matches only the first time. The note goes to
-stderr in every output format: an agent reading the JSON on stdout still
-gets told that `ready` rests on the image alone.
+A standalone node has no rollouts, and there the instance count is enough,
+because the apply itself returns only when the deploy has finished. So
+`rollouts` stays an `Option`, and `None` has one meaning: this is a standalone
+node. Before, it meant that or "the read failed", and one value with two
+meanings is how the bug got in.
 
 `--wait` is a flag, not `--wait 5m` as the issue suggested. A flag with an
 optional value would read `relish apply --wait app.toml` as a wait of

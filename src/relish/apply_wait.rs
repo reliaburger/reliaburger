@@ -16,23 +16,19 @@
 //! Everything it reads is what `relish apps` reads, the council's desired
 //! apps (`GET /v1/diagnostics/apps`) and every node's instances, plus one
 //! leader read, `GET /v1/diagnostics/rollouts`, which says whether each
-//! app's current spec has rolled out. A node that predates that read
-//! answers 404, and a follower whose leader predates it passes that 404 on.
-//! Without the read, an update looks ready at once, since the old version's
-//! instances run every replica, so the wait counts only the instances that
-//! run the applied image. Where it can't tell the images apart (a process
-//! workload, or a node that pinned the image to its digest) it counts every
-//! running replica and warns once that it does (#2302).
+//! app's current spec has rolled out. Without that answer an update looks
+//! ready at once, since the old version's instances run every replica, so a
+//! look whose rollouts read failed counts as no look: the wait goes on and
+//! keeps the error (#3417). Only a standalone node has no rollouts. There
+//! the apply itself returns once the deploy has finished.
 //!
 //! An app that serves a port is ready only once every node routes to it as
 //! well: each node's `/v1/resolve`, read through the entry node's relay,
 //! lists every running replica as a healthy backend. That's the view each
 //! node's connect hook was given. A replica runs on its own node seconds
 //! before the leader's next endpoint catalogue reaches the others, and until
-//! then their clients had no backend to connect to (#2570). An entry node
-//! that predates relaying that read answers 404, and the wait goes without
-//! it and says so. A node that showed its instances but not its routing
-//! holds the wait, since nothing says it routes yet. Only the replicas on
+//! then their clients had no backend to connect to (#2570). A node that
+//! showed its instances but not its routing holds the wait, since nothing says it routes yet. Only the replicas on
 //! nodes the app is placed on need a route: one on a node the app moved off
 //! is leaving, and every node may have withdrawn it already.
 //!
@@ -179,9 +175,8 @@ pub struct AppReadiness {
     /// from a standalone node, which doesn't track rollouts.
     pub rolled_out: Option<bool>,
     /// Whether every node that answered routes connections to every running
-    /// replica on the nodes it's placed on; `null` when it serves no port,
-    /// the cluster can't show each node's routing, or a node that showed
-    /// its instances didn't show its routing.
+    /// replica on the nodes it's placed on; `null` when it serves no port, or
+    /// a node that showed its instances didn't show its routing.
     pub routable: Option<bool>,
     /// What it's doing, in one line: `1/3 running; 2 pulling nginx:1.27 on
     /// node-2, node-3`.
@@ -231,22 +226,20 @@ pub fn assess(targets: &[WaitTarget], observation: &Observation) -> Vec<AppReadi
                 .desired
                 .iter()
                 .find(|app| app.app == target.app && app.namespace == target.namespace);
-            // An app the leader didn't list, or no answer at all from a
-            // node that predates the read, is unknown, not "rolling out".
-            let rolled_out = observation.rollouts.as_ref().and_then(|rollouts| {
-                rollouts
-                    .iter()
-                    .find(|app| app.app == target.app && app.namespace == target.namespace)
-                    .map(|app| app.rolled_out)
+            // On a cluster, an app the leader doesn't list hasn't rolled out
+            // as far as anyone knows, so it isn't ready.
+            let rolled_out = observation.rollouts.as_ref().map(|rollouts| {
+                rollouts.iter().any(|app| {
+                    app.app == target.app && app.namespace == target.namespace && app.rolled_out
+                })
             });
             match evidence {
                 Some(evidence) => assess_app(
                     target,
                     evidence,
                     rolled_out,
-                    observation.rollouts.is_some(),
                     &observation.instances,
-                    observation.routing.as_ref(),
+                    &observation.routing,
                     &observation.tails,
                 ),
                 None => AppReadiness {
@@ -272,31 +265,19 @@ fn assess_app(
     target: &WaitTarget,
     evidence: &DesiredAppEvidence,
     rolled_out: Option<bool>,
-    rollouts_known: bool,
     instances: &Instances,
-    routing: Option<&Routing>,
+    routing: &Routing,
     tails: &LogTails,
 ) -> AppReadiness {
-    let all: Vec<&ClusterInstanceStatus> = instances
+    let own: Vec<&ClusterInstanceStatus> = instances
         .rows
         .iter()
         .filter(|row| {
             row.instance.app_name == target.app && row.instance.namespace == target.namespace
         })
         .collect();
-    // With no rollouts read, the old version's instances would count as
-    // the new one's: keep only those on the applied image, where that can
-    // be told.
-    let own = if rollouts_known {
-        all.clone()
-    } else {
-        on_applied_image(target, &all).unwrap_or_else(|| all.clone())
-    };
     let is_running = |row: &&&ClusterInstanceStatus| row.instance.is_ready();
     let running = u32::try_from(own.iter().filter(is_running).count()).unwrap_or(u32::MAX);
-    let older = u32::try_from(all.iter().filter(is_running).count())
-        .unwrap_or(u32::MAX)
-        .saturating_sub(running);
     let wanted = wanted(target.count, evidence);
     // Only the replicas on nodes the app is placed on need a route. The
     // leader releases a rollout once every node it's placed on runs the
@@ -309,13 +290,10 @@ fn assess_app(
         .filter(|row| is_running(&row))
         .filter(|row| evidence.placements.is_empty() || evidence.placements.contains_key(&row.node))
         .collect();
-    let routes = match routing {
-        Some(routing) if target.serves => Some(Routes {
-            unrouted: unrouted_nodes(target, &replicas, routing),
-            unseen: unseen_nodes(routing, instances),
-        }),
-        _ => None,
-    };
+    let routes = target.serves.then(|| Routes {
+        unrouted: unrouted_nodes(target, &replicas, routing),
+        unseen: unseen_nodes(routing, instances),
+    });
     // An app that wants no replicas never rolls out anywhere, so there's
     // nothing to wait for.
     let ready = evidence.desired_replicas == 0
@@ -339,7 +317,7 @@ fn assess_app(
             rolled_out,
             wanted,
             &own,
-            (running, older),
+            running,
             ready,
             instances,
             routes.as_ref(),
@@ -439,126 +417,6 @@ fn unrouted_nodes(
         .collect()
 }
 
-/// The instances in `own` that run the image `target` applies, or `None`
-/// when that can't be told for every one of them: the app runs no image, a
-/// node didn't report an instance's image, or pinning replaced its tag.
-fn on_applied_image<'a>(
-    target: &WaitTarget,
-    own: &[&'a ClusterInstanceStatus],
-) -> Option<Vec<&'a ClusterInstanceStatus>> {
-    let applied = target.image.as_deref()?;
-    let mut current = Vec::new();
-    for row in own {
-        if runs_image(applied, row.instance.image.as_deref()?)? {
-            current.push(*row);
-        }
-    }
-    Some(current)
-}
-
-/// Whether an instance that reports `running` runs the image reference
-/// `applied`, or `None` when that can't be told. A node reports the
-/// reference bound to its digest (`nginx:1.27@sha256:…`) when apply pinned
-/// one, or with the tag replaced (`nginx@sha256:…`), which no longer says
-/// which tag it was.
-fn runs_image(applied: &str, running: &str) -> Option<bool> {
-    if running == applied
-        || running
-            .strip_prefix(applied)
-            .is_some_and(|rest| rest.starts_with('@'))
-    {
-        return Some(true);
-    }
-    match (
-        crate::pickle::types::image_pin_digest(applied),
-        crate::pickle::types::image_pin_digest(running),
-    ) {
-        (Some(applied), Some(running)) => Some(applied == running),
-        (None, Some(_)) => None,
-        _ => Some(false),
-    }
-}
-
-/// What `relish apply --wait` says when the cluster can't report whether a
-/// rollout finished, or whether every node routes to an app, with why it
-/// can't.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WaitNotice {
-    /// Every app's instances can be told apart by image, so the wait counts
-    /// only those on the applied image.
-    ByImage(String),
-    /// Some app's can't, so the wait counts every running replica, and an
-    /// update may look ready while the old version still runs.
-    CountOnly(String),
-    /// Each node's routing can't be read, so an app that serves a port is
-    /// ready once its replicas run, and another node's clients may not
-    /// reach it for a few seconds more.
-    Unrouted(String),
-}
-
-impl std::fmt::Display for WaitNotice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ByImage(reason) => write!(
-                f,
-                "note: the cluster can't report rollouts ({reason}); \
-                 --wait counts only instances running the applied image"
-            ),
-            Self::CountOnly(reason) => write!(
-                f,
-                "warning: the cluster can't report rollouts ({reason}), \
-                 so --wait counts running replicas only"
-            ),
-            Self::Unrouted(reason) => write!(
-                f,
-                "note: the cluster can't show each node's routing ({reason}); \
-                 --wait doesn't wait for every node to route to the apps"
-            ),
-        }
-    }
-}
-
-/// What to tell people about `observation`, if it has no rollouts read.
-pub fn rollouts_notice(targets: &[WaitTarget], observation: &Observation) -> Option<WaitNotice> {
-    if observation.rollouts.is_some() {
-        return None;
-    }
-    let reason = observation
-        .rollouts_error
-        .clone()
-        .unwrap_or_else(|| "no rollouts read".to_string());
-    let by_image = targets.iter().all(|target| {
-        let own: Vec<&ClusterInstanceStatus> = observation
-            .instances
-            .rows
-            .iter()
-            .filter(|row| {
-                row.instance.app_name == target.app && row.instance.namespace == target.namespace
-            })
-            .collect();
-        on_applied_image(target, &own).is_some()
-    });
-    Some(if by_image {
-        WaitNotice::ByImage(reason)
-    } else {
-        WaitNotice::CountOnly(reason)
-    })
-}
-
-/// What to tell people about `observation`, if it can't show each node's
-/// routing and an app in the file serves a port.
-pub fn routing_notice(targets: &[WaitTarget], observation: &Observation) -> Option<WaitNotice> {
-    if observation.routing.is_some() || !targets.iter().any(|target| target.serves) {
-        return None;
-    }
-    Some(WaitNotice::Unrouted(
-        observation
-            .routing_error
-            .clone()
-            .unwrap_or_else(|| "no routing read".to_string()),
-    ))
-}
-
 /// How many running replicas make the app whole. A daemon set or an
 /// autoscaled app wants what the scheduler placed, once it placed every
 /// replica it could; until then, and for a fixed count, the council's count.
@@ -633,7 +491,7 @@ fn phase(
     rolled_out: Option<bool>,
     desired: u32,
     own: &[&ClusterInstanceStatus],
-    (running, older): (u32, u32),
+    running: u32,
     ready: bool,
     instances: &Instances,
     routes: Option<&Routes>,
@@ -685,28 +543,6 @@ fn phase(
     let exited = exited_phrases(&passing);
     let none_exited = exited.is_empty();
     parts.extend(exited);
-    if older > 0 {
-        // Only the instances the wait set aside run an older image.
-        let mut on: Vec<&str> = instances
-            .rows
-            .iter()
-            .filter(|row| {
-                row.instance.app_name == target.app
-                    && row.instance.namespace == target.namespace
-                    && row.instance.is_ready()
-                    && !own
-                        .iter()
-                        .any(|kept| kept.node == row.node && kept.instance.id == row.instance.id)
-            })
-            .map(|row| row.node.as_str())
-            .collect();
-        on.sort_unstable();
-        on.dedup();
-        parts.push(format!(
-            "{older} still on an older image on {}",
-            on.join(", ")
-        ));
-    }
     let restarts: u32 = own.iter().map(|row| row.instance.restart_count).sum();
     if restarts > 0 {
         parts.push(format!("restarted {restarts} time(s)"));
@@ -763,16 +599,10 @@ pub struct Observation {
     /// Every node's instances.
     pub instances: Instances,
     /// Whether each app's current spec rolled out, from the leader; `None`
-    /// when the read failed, as it does on a node, or behind a leader, that
-    /// predates `GET /v1/diagnostics/rollouts`.
+    /// on a standalone node, which has no rollouts.
     pub rollouts: Option<Vec<RolloutEvidence>>,
-    /// Why `rollouts` is `None`.
-    pub rollouts_error: Option<String>,
-    /// Every node's routing; `None` when it can't be read, as through an
-    /// entry node that predates relaying `GET /v1/resolve`.
-    pub routing: Option<Routing>,
-    /// Why `routing` is `None`.
-    pub routing_error: Option<String>,
+    /// Every node's routing.
+    pub routing: Routing,
     /// The last log lines of instances failing their checks.
     pub tails: LogTails,
 }
@@ -789,8 +619,7 @@ pub struct Routing {
 }
 
 /// Ask every node for its routing, through the entry node's relay; on a
-/// standalone node, ask it. An entry node that doesn't relay the read
-/// answers 404 for every node, which comes back as that 404.
+/// standalone node, ask it.
 pub async fn collect_routing(client: &BunClient) -> Result<Routing, RelishError> {
     let nodes = client.nodes().await?;
     if nodes.is_empty() {
@@ -799,64 +628,33 @@ pub async fn collect_routing(client: &BunClient) -> Result<Routing, RelishError>
             unanswered: Vec::new(),
         });
     }
-    // Each answer keeps its error whole, so a relay's 404 can be told apart.
-    let (answered, mut unanswered) = apps_cmd::ask_each_node(client, &nodes, |node| async move {
-        Ok(node.resolve_all().await)
-    })
-    .await;
-    let mut views = Vec::new();
-    let mut not_relayed = None;
-    for (node, answer) in answered {
-        match answer {
-            Ok(view) => views.push((node, view)),
-            Err(error @ RelishError::ApiError { status: 404, .. }) => {
-                unanswered.push((node, error.to_string()));
-                not_relayed = Some(error);
-            }
-            Err(error) => unanswered.push((node, error.to_string())),
-        }
-    }
-    match not_relayed {
-        Some(error) if views.is_empty() => Err(error),
-        _ => Ok(Routing { views, unanswered }),
-    }
+    let (views, unanswered) =
+        apps_cmd::ask_each_node(
+            client,
+            &nodes,
+            |node| async move { node.resolve_all().await },
+        )
+        .await;
+    Ok(Routing { views, unanswered })
 }
 
-/// Look at the cluster once, the way `relish apps` does.
+/// Look at the cluster once, the way `relish apps` does. Any read that fails
+/// makes it no look at all: going on without the rollouts, or without the
+/// routing, would say ready too early.
 pub async fn observe(client: &BunClient) -> Result<Observation, RelishError> {
-    let (desired, instances, rollouts, routing) = tokio::join!(
+    let (nodes, desired, instances, rollouts, routing) = tokio::try_join!(
+        client.nodes(),
         client.desired_apps(),
         apps_cmd::collect_instances(client),
         client.rollouts(),
         collect_routing(client)
-    );
-    // A failed rollouts read is no rollouts read, never a failed look: the
-    // wait then goes by the image each instance runs (#2302).
-    let (rollouts, rollouts_error) = match rollouts {
-        Ok(rollouts) => (Some(rollouts), None),
-        Err(RelishError::ApiError { status: 404, .. }) => {
-            (None, Some("it may run an older release".to_string()))
-        }
-        Err(error) => (None, Some(error.to_string())),
-    };
-    // Without each node's routing the wait goes by the instances alone,
-    // as before #2570, and says so.
-    let (routing, routing_error) = match routing {
-        Ok(routing) => (Some(routing), None),
-        Err(RelishError::ApiError { status: 404, .. }) => {
-            (None, Some("it may run an older release".to_string()))
-        }
-        // Any other failure is no look at all: going without the routing
-        // then would say ready too early.
-        Err(error) => return Err(error),
-    };
+    )?;
+    let standalone = nodes.is_empty() && rollouts.is_empty();
     Ok(Observation {
-        desired: desired?,
-        instances: instances?,
-        rollouts,
-        rollouts_error,
+        desired,
+        instances,
+        rollouts: (!standalone).then_some(rollouts),
         routing,
-        routing_error,
         tails: LogTails::new(),
     })
 }
@@ -899,9 +697,7 @@ pub struct WaitReport {
 
 /// Watch `targets` until each is ready, a rollout fails, or `timeout`
 /// passes, looking every `poll` with `observe`. `progress` hears each app
-/// whose phase or log lines changed, with the time since the wait started. `notice`
-/// hears, once each, that the cluster can't report rollouts and how the
-/// wait counts instead, and that it can't show each node's routing.
+/// whose phase or log lines changed, with the time since the wait started.
 ///
 /// A look that fails (a leader election, a node that didn't answer in time)
 /// doesn't end the wait: the next one may succeed. Its error is kept for
@@ -912,7 +708,6 @@ pub async fn wait_until_ready<F, Fut>(
     poll: Duration,
     mut observe: F,
     mut progress: impl FnMut(Duration, &AppReadiness),
-    mut notice: impl FnMut(&WaitNotice),
 ) -> WaitReport
 where
     F: FnMut() -> Fut,
@@ -921,7 +716,6 @@ where
     let started = tokio::time::Instant::now();
     let deadline = started + timeout;
     let mut seen: HashMap<(String, String), (String, usize)> = HashMap::new();
-    let (mut noted, mut warned, mut unrouted) = (false, false, false);
     let mut apps: Vec<AppReadiness> = targets
         .iter()
         .map(|target| AppReadiness {
@@ -949,23 +743,6 @@ where
         match tokio::time::timeout(budget, observe()).await {
             Ok(Ok(observation)) => {
                 last_error = None;
-                match rollouts_notice(targets, &observation) {
-                    Some(told @ WaitNotice::ByImage(_)) if !noted => {
-                        noted = true;
-                        notice(&told);
-                    }
-                    Some(told @ WaitNotice::CountOnly(_)) if !warned => {
-                        warned = true;
-                        notice(&told);
-                    }
-                    _ => {}
-                }
-                if let Some(told) = routing_notice(targets, &observation)
-                    && !unrouted
-                {
-                    unrouted = true;
-                    notice(&told);
-                }
                 apps = assess(targets, &observation);
                 for app in &mut apps {
                     remembered.update(app, &observation.instances.rows, &observation.tails);
@@ -1437,9 +1214,6 @@ pub(crate) async fn wait_for(
                 eprint!("{}", shown.progress(elapsed, app));
             }
         },
-        // Every output gets this on stderr: an agent reading the JSON on
-        // stdout needs to know `ready` may be early.
-        |notice| eprintln!("{notice}"),
     )
     .await;
     wait_data(report, applied, timeout, config)
@@ -1500,8 +1274,8 @@ mod tests {
         }
     }
 
-    /// One look at the cluster. With no app's rollout known, the answer is
-    /// an old node's: no rollouts at all.
+    /// One look at the cluster. With no app's rollout known, it's a
+    /// standalone node's: no rollouts at all.
     fn look(apps: Vec<Evidence>, rows: Vec<ClusterInstanceStatus>) -> Observation {
         let rollouts = apps.iter().any(|app| app.rolled_out.is_some()).then(|| {
             apps.iter()
@@ -1518,12 +1292,8 @@ mod tests {
         Observation {
             desired: apps.into_iter().map(|app| app.desired).collect(),
             instances: instances(rows),
-            rollouts_error: rollouts
-                .is_none()
-                .then(|| "it may run an older release".to_string()),
             rollouts,
-            routing: None,
-            routing_error: None,
+            routing: Routing::default(),
             tails: LogTails::new(),
         }
     }
@@ -1662,96 +1432,6 @@ mod tests {
         );
         assert!(!seen[0].ready);
         assert_eq!(seen[0].phase, "1/1 running; finishing the rollout");
-    }
-
-    /// One running instance of `app` from `image`.
-    fn running_image(node: &str, app: &str, id: &str, image: &str) -> ClusterInstanceStatus {
-        let mut row = instance(node, app, id, "ready");
-        row.instance.image = Some(image.to_string());
-        row
-    }
-
-    /// #2302: a 0.3.2 node has no rollouts read. Its old version's
-    /// instances still run every replica, so counting them would say ready
-    /// at once; only the instances on the applied image count.
-    #[test]
-    fn an_image_update_without_a_rollouts_read_isnt_ready_while_the_old_image_runs() {
-        let apps = [evidence("web", 1, None)];
-        let old = instances(vec![running_image("node-1", "web", "web-0", "nginx:1.26")]);
-        let seen = assessed(&[target("web")], &apps, &old);
-        assert!(!seen[0].ready, "{seen:?}");
-        assert_eq!(seen[0].running, 0);
-        assert_eq!(
-            seen[0].phase,
-            "0/1 running; 1 still on an older image on node-1; 1 placed"
-        );
-
-        let new = instances(vec![running_image("node-2", "web", "web-1", "nginx:1.27")]);
-        let seen = assessed(&[target("web")], &apps, &new);
-        assert!(seen[0].ready, "{seen:?}");
-        // A node binds the image to its digest when apply pinned one.
-        let pinned = instances(vec![running_image(
-            "node-2",
-            "web",
-            "web-1",
-            &format!("nginx:1.27@sha256:{}", "a".repeat(64)),
-        )]);
-        assert!(assessed(&[target("web")], &apps, &pinned)[0].ready);
-    }
-
-    #[test]
-    fn images_compare_by_reference_and_by_digest() {
-        let digest = |c: char| format!("sha256:{}", c.to_string().repeat(64));
-        assert_eq!(runs_image("nginx:1.27", "nginx:1.27"), Some(true));
-        assert_eq!(runs_image("nginx:1.27", "nginx:1.26"), Some(false));
-        assert_eq!(
-            runs_image("nginx:1.27", &format!("nginx:1.27@{}", digest('a'))),
-            Some(true)
-        );
-        assert_eq!(
-            runs_image(
-                &format!("nginx@{}", digest('a')),
-                &format!("nginx@{}", digest('b'))
-            ),
-            Some(false)
-        );
-        // Pinning replaced the tag: which tag it was can't be told.
-        assert_eq!(
-            runs_image("nginx:1.27", &format!("nginx@{}", digest('a'))),
-            None
-        );
-    }
-
-    /// #2302: with no rollouts read and nothing to tell versions apart by,
-    /// the wait counts every running replica, and says so.
-    #[test]
-    fn without_rollouts_or_images_the_wait_counts_replicas_and_warns() {
-        let process = WaitTarget {
-            image: None,
-            ..target("web")
-        };
-        let observation = look(
-            vec![evidence("web", 1, None)],
-            vec![instance("node-1", "web", "web-0", "ready")],
-        );
-        assert!(assess(std::slice::from_ref(&process), &observation)[0].ready);
-        let notice = rollouts_notice(&[process], &observation).unwrap();
-        assert!(matches!(notice, WaitNotice::CountOnly(_)), "{notice:?}");
-        assert_eq!(
-            notice.to_string(),
-            "warning: the cluster can't report rollouts (it may run an older release), \
-             so --wait counts running replicas only"
-        );
-        // Images that tell the versions apart: a note, not a warning.
-        let observation = look(
-            vec![evidence("web", 1, None)],
-            vec![running_image("node-1", "web", "web-0", "nginx:1.26")],
-        );
-        let notice = rollouts_notice(&[target("web")], &observation).unwrap();
-        assert!(matches!(notice, WaitNotice::ByImage(_)), "{notice:?}");
-        // A cluster that reports rollouts needs neither.
-        let observation = look(vec![evidence("web", 1, Some(true))], Vec::new());
-        assert_eq!(rollouts_notice(&[target("web")], &observation), None);
     }
 
     #[test]
@@ -1942,11 +1622,11 @@ mod tests {
             ]
         };
         let mut observation = look(vec![evidence("web", 2, Some(true))], rows);
-        observation.routing = Some(routed(vec![
+        observation.routing = routed(vec![
             ("node-1", view(&full())),
             ("node-2", view(&[("web-1", 6379, true)])),
             ("node-3", Vec::new()),
-        ]));
+        ]);
         let seen = assess(&[service()], &observation);
         assert!(!seen[0].ready, "{seen:?}");
         assert_eq!(seen[0].routable, Some(false));
@@ -1955,7 +1635,7 @@ mod tests {
             "2/2 running; not routed yet from node-2, node-3"
         );
 
-        observation.routing = Some(routed(vec![
+        observation.routing = routed(vec![
             ("node-1", view(&full())),
             (
                 "node-2",
@@ -1971,7 +1651,7 @@ mod tests {
                     ("node-2:10.0.0.2:32000:def", 32000, true),
                 ]),
             ),
-        ]));
+        ]);
         let seen = assess(&[service()], &observation);
         assert!(seen[0].ready, "{seen:?}");
         assert_eq!(seen[0].routable, Some(true));
@@ -1986,13 +1666,13 @@ mod tests {
             vec![evidence("web", 1, Some(true))],
             vec![replica("node-1", "web-0", 31000)],
         );
-        observation.routing = Some(routed(vec![(
+        observation.routing = routed(vec![(
             "node-2",
             view(&[
                 ("node-1:10.0.0.1:31000", 31000, false),
                 ("node-1:10.0.0.1:30999", 30999, true),
             ]),
-        )]));
+        )]);
         let seen = assess(&[service()], &observation);
         assert!(!seen[0].ready, "{seen:?}");
         assert_eq!(seen[0].routable, Some(false));
@@ -2015,12 +1695,12 @@ mod tests {
         routing
             .unanswered
             .push(("node-2".to_string(), "no answer in 5 s".to_string()));
-        observation.routing = Some(routing);
+        observation.routing = routing;
         let seen = assess(&[service()], &observation);
         assert!(seen[0].ready, "{seen:?}");
         assert_eq!(seen[0].routable, Some(true));
 
-        observation.routing = Some(routed(vec![("node-2", Vec::new())]));
+        observation.routing = routed(vec![("node-2", Vec::new())]);
         let worker = target("web");
         let seen = assess(std::slice::from_ref(&worker), &observation);
         assert!(seen[0].ready, "{seen:?}");
@@ -2037,13 +1717,13 @@ mod tests {
             vec![evidence("web", 1, Some(true))],
             vec![replica("node-1", "web-0", 31000)],
         );
-        observation.routing = Some(Routing {
+        observation.routing = Routing {
             views: Vec::new(),
             unanswered: vec![
                 ("node-1".to_string(), "no answer in 5 s".to_string()),
                 ("node-2".to_string(), "no answer in 5 s".to_string()),
             ],
-        });
+        };
         let seen = assess(&[service()], &observation);
         assert!(!seen[0].ready, "{seen:?}");
         assert_eq!(seen[0].routable, None, "unknown, not routable");
@@ -2053,20 +1733,20 @@ mod tests {
         );
 
         // One view in, one still missing: still unknown.
-        observation.routing = Some(Routing {
+        observation.routing = Routing {
             views: vec![("node-1".to_string(), view(&[("web-0", 6379, true)]))],
             unanswered: vec![("node-2".to_string(), "no answer in 5 s".to_string())],
-        });
+        };
         let seen = assess(&[service()], &observation);
         assert!(!seen[0].ready, "{seen:?}");
         assert_eq!(seen[0].routable, None);
         assert_eq!(seen[0].phase, "1/1 running; no routing answer from node-2");
 
         // A node that does answer and doesn't route says so: not routable.
-        observation.routing = Some(Routing {
+        observation.routing = Routing {
             views: vec![("node-1".to_string(), Vec::new())],
             unanswered: vec![("node-2".to_string(), "no answer in 5 s".to_string())],
-        });
+        };
         let seen = assess(&[service()], &observation);
         assert_eq!(seen[0].routable, Some(false));
     }
@@ -2089,38 +1769,14 @@ mod tests {
             ],
         );
         let new_only = || view(&[("node-1:10.0.0.1:31000", 31000, true)]);
-        observation.routing = Some(routed(vec![
+        observation.routing = routed(vec![
             ("node-1", view(&[("web-1", 6379, true)])),
             ("node-2", new_only()),
             ("node-3", new_only()),
-        ]));
+        ]);
         let seen = assess(&[service()], &observation);
         assert!(seen[0].ready, "{seen:?}");
         assert_eq!(seen[0].routable, Some(true));
-    }
-
-    /// Through an entry node that can't relay each node's routing, the wait
-    /// goes by the instances and says once that it does, if the file has a
-    /// service.
-    #[test]
-    fn without_each_nodes_routing_the_wait_says_it_cant_check() {
-        let mut observation = look(
-            vec![evidence("web", 1, Some(true))],
-            vec![replica("node-1", "web-0", 31000)],
-        );
-        observation.routing_error = Some("it may run an older release".to_string());
-        let seen = assess(&[service()], &observation);
-        assert!(seen[0].ready, "{seen:?}");
-        assert_eq!(seen[0].routable, None);
-        let notice = routing_notice(&[service()], &observation).unwrap();
-        assert_eq!(
-            notice.to_string(),
-            "note: the cluster can't show each node's routing (it may run an older \
-             release); --wait doesn't wait for every node to route to the apps"
-        );
-        assert_eq!(routing_notice(&[target("web")], &observation), None);
-        observation.routing = Some(Routing::default());
-        assert_eq!(routing_notice(&[service()], &observation), None);
     }
 
     #[test]
@@ -2226,7 +1882,6 @@ mod tests {
             Duration::from_secs(1),
             script(looks),
             |elapsed, app| lines.push(progress_line(elapsed, app)),
-            |_| {},
         )
         .await;
         assert!(report.ready, "{report:?}");
@@ -2281,7 +1936,6 @@ mod tests {
             Duration::from_secs(1),
             script(looks),
             |elapsed, app| out.push_str(&shown.progress(elapsed, app)),
-            |_| {},
         )
         .await;
         (report, out)
@@ -2718,6 +2372,10 @@ mod tests {
                 get(|| async { axum::Json(Vec::<serde_json::Value>::new()) }),
             )
             .route(
+                "/v1/resolve",
+                get(|| async { axum::Json(Vec::<serde_json::Value>::new()) }),
+            )
+            .route(
                 "/v1/nodes/local/relay/v1/logs/entries/web/default",
                 get(std::future::pending::<()>),
             );
@@ -2735,7 +2393,6 @@ mod tests {
             Duration::from_secs(60),
             || observe_with_logs(&client, &targets, &tails),
             |_, app| named = Some((started.elapsed(), app.phase.clone())),
-            |_| {},
         )
         .await;
         let (after, phase) = named.expect("the first look names the check");
@@ -2805,49 +2462,20 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
-    /// #2302: the warning that the cluster can't report rollouts is
-    /// printed once, not on every look.
-    #[tokio::test(start_paused = true)]
-    async fn the_wait_warns_once_when_the_cluster_cant_report_rollouts() {
-        let process = WaitTarget {
-            image: None,
-            ..target("web")
-        };
-        let looks = vec![
-            Ok(look(vec![evidence("web", 1, None)], Vec::new())),
-            Ok(look(vec![evidence("web", 1, None)], Vec::new())),
-            Ok(look(
-                vec![evidence("web", 1, None)],
-                vec![instance("node-1", "web", "web-0", "ready")],
-            )),
-        ];
-        let mut notices = Vec::new();
-        let report = wait_until_ready(
-            &[process],
-            Duration::from_secs(60),
-            Duration::from_secs(1),
-            script(looks),
-            |_, _| {},
-            |notice| notices.push(notice.to_string()),
-        )
-        .await;
-        assert!(report.ready, "{report:?}");
-        assert_eq!(notices.len(), 1, "{notices:?}");
-        assert!(notices[0].starts_with("warning: the cluster can't report rollouts"));
-    }
-
-    /// A stub node: no other nodes, one running `web` instance on the
-    /// applied image, the council's desired apps, and a rollouts read
-    /// answering `rollouts_status`.
-    async fn stub_node(rollouts_status: u16) -> String {
+    /// A node whose `web` runs the old version, as an update that changed only
+    /// its environment leaves it at first: one instance, on the applied
+    /// image, passing its check. Its rollouts read gives `answers` in turn,
+    /// the last one again and again.
+    async fn stub_node(answers: Vec<(u16, serde_json::Value)>) -> String {
         use axum::routing::get;
-        let row = running_image("local", "web", "web-0", "nginx:1.27");
+        let empty = || async { axum::Json(Vec::<serde_json::Value>::new()) };
+        let mut row = instance("local", "web", "web-0", "ready");
+        row.instance.image = Some("nginx:1.27".to_string());
         let desired = evidence("web", 1, None).desired;
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let app = axum::Router::new()
-            .route(
-                "/v1/cluster/nodes",
-                get(|| async { axum::Json(Vec::<serde_json::Value>::new()) }),
-            )
+            .route("/v1/cluster/nodes", get(empty))
+            .route("/v1/resolve", get(empty))
             .route(
                 "/v1/status",
                 get(move || async move { axum::Json(vec![row]) }),
@@ -2859,9 +2487,11 @@ mod tests {
             .route(
                 "/v1/diagnostics/rollouts",
                 get(move || async move {
+                    let turn = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let (status, body) = answers[turn.min(answers.len() - 1)].clone();
                     (
-                        axum::http::StatusCode::from_u16(rollouts_status).unwrap(),
-                        axum::Json(serde_json::json!({"error": "the leader answered 404"})),
+                        axum::http::StatusCode::from_u16(status).unwrap(),
+                        axum::Json(body),
                     )
                 }),
             );
@@ -2871,24 +2501,74 @@ mod tests {
         format!("http://{address}")
     }
 
-    /// #2302: a failed rollouts read (a 0.3.3 follower of a 0.3.2 leader
-    /// answered 503 before the fix) is no rollouts read, not a failed look:
-    /// the apps and instances still come back.
+    /// What the leader says of `web`'s current spec.
+    fn rollout(rolled_out: bool) -> (u16, serde_json::Value) {
+        let evidence = RolloutEvidence {
+            app: "web".to_string(),
+            namespace: "default".to_string(),
+            fingerprint: "f".to_string(),
+            rolled_out,
+        };
+        (200, serde_json::json!([evidence]))
+    }
+
+    async fn wait_on(answers: Vec<(u16, serde_json::Value)>, timeout: Duration) -> WaitReport {
+        let client = BunClient::new_with_token(&stub_node(answers).await, None);
+        wait_until_ready(
+            &[target("web")],
+            timeout,
+            Duration::from_millis(50),
+            || observe(&client),
+            |_, _| {},
+        )
+        .await
+    }
+
+    /// #3417: when the leader can't say whether the new version rolled out,
+    /// the instances that run may all be the old version's. The wait used to
+    /// count them and say ready.
     #[tokio::test]
-    async fn a_failed_rollouts_read_still_reports_the_apps() {
-        for status in [404, 503, 500] {
-            let client = BunClient::new_with_token(&stub_node(status).await, None);
-            let observation = observe(&client).await.unwrap();
-            assert_eq!(observation.desired.len(), 1, "{status}");
-            assert_eq!(observation.instances.rows.len(), 1, "{status}");
-            assert!(observation.rollouts.is_none(), "{status}");
-            let reason = observation.rollouts_error.unwrap();
-            if status == 404 {
-                assert_eq!(reason, "it may run an older release");
-            } else {
-                assert!(reason.contains(&status.to_string()), "{reason}");
-            }
+    async fn a_rollouts_read_that_fails_is_never_ready() {
+        for status in [404, 500, 503] {
+            let answer = (status, serde_json::json!({"error": "no leader yet"}));
+            let report = wait_on(vec![answer], Duration::from_millis(500)).await;
+            assert!(!report.ready, "{status}: {report:?}");
+            let error = report.last_error.unwrap();
+            assert!(error.contains("no leader yet"), "{status}: {error}");
         }
+    }
+
+    /// #3417: one failed read, as while the leader changes, neither ends the
+    /// wait nor fails it: it goes on until the leader says the rollout is
+    /// done.
+    #[tokio::test]
+    async fn the_wait_goes_on_after_a_failed_rollouts_read() {
+        let asked = vec![
+            (503, serde_json::json!({"error": "no leader yet"})),
+            rollout(false),
+            rollout(false),
+            rollout(true),
+        ];
+        let report = wait_on(asked, Duration::from_secs(20)).await;
+        assert!(report.ready, "{report:?}");
+        assert_eq!(report.apps[0].rolled_out, Some(true));
+        assert_eq!(report.last_error, None);
+        // Three looks came before the one that ended it.
+        assert!(report.waited >= Duration::from_millis(150), "{report:?}");
+    }
+
+    /// #3417: on a cluster, an app the leader doesn't list among its rollouts
+    /// isn't known to have rolled out.
+    #[test]
+    fn an_app_missing_from_the_leaders_rollouts_isnt_ready() {
+        let seen = assessed(
+            &[target("web")],
+            &[evidence("web", 1, None), evidence("db", 1, Some(true))],
+            &instances(vec![instance("node-1", "web", "web-0", "ready")]),
+        );
+        assert!(!seen[0].ready, "{seen:?}");
+        assert_eq!(seen[0].rolled_out, Some(false));
+        assert_eq!(seen[0].phase, "1/1 running; finishing the rollout");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2903,7 +2583,6 @@ mod tests {
             Duration::from_secs(1),
             script(looks),
             |_, _| {},
-            |_| {},
         )
         .await;
         assert!(!report.ready);
@@ -2932,7 +2611,6 @@ mod tests {
             Duration::from_secs(1),
             script(looks),
             |_, _| {},
-            |_| {},
         )
         .await;
         assert!(!report.ready);

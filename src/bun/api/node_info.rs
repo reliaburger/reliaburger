@@ -934,10 +934,9 @@ async fn read_from_leader_or_missing<T: serde::de::DeserializeOwned>(
 /// rollouts and answers an empty list. A token sees only the apps in its
 /// scope.
 ///
-/// A leader that doesn't serve the read (an older release during a rolling
-/// upgrade) answers 404, and the follower passes the 404 on (#2302): relish
-/// then sees what it would see asking the old node itself, and waits on the
-/// instances alone.
+/// A leader that doesn't serve the read answers 404, and the follower passes
+/// the 404 on and says so (#2302). Without an answer relish never calls an
+/// app ready (#3417).
 pub(super) async fn rollouts_handler(
     State(state): State<ApiState>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
