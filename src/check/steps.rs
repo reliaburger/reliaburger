@@ -84,6 +84,9 @@ pub enum NodeFault {
         /// How long ago it ended.
         ended_ago_ms: u64,
     },
+    /// Had it, and can't tell when: its clock began again when the machine
+    /// rebooted, which also ended the fault.
+    OverSinceReboot,
     /// Was asked, and didn't answer.
     NotHeard,
 }
@@ -418,7 +421,8 @@ pub struct WindowsAgo {
     /// Before the change. `None` for a new app, and for a leader that wasn't
     /// there when the change was written: it can't tell where the change is.
     pub before: Option<Ago>,
-    /// Without the fault. `None` while the apps roll out.
+    /// Without the fault. `None` while the apps roll out, and when nobody can
+    /// tell which node had the fault first.
     pub calm: Option<Ago>,
     /// With the fault. `None` unless it ran for its whole window.
     pub fault: Option<Ago>,
@@ -429,24 +433,10 @@ pub struct WindowsAgo {
 /// A leader may know less than its predecessor about when a phase began. Its
 /// window is then a later one, and never one that reaches into another phase.
 pub fn windows_ago(check: &CheckRecord, seen: &Seen) -> WindowsAgo {
-    let started = |node: &NodeFault| match *node {
-        NodeFault::Active { started_ago_ms } | NodeFault::Over { started_ago_ms, .. } => {
-            Some(started_ago_ms)
-        }
-        NodeFault::NotThere | NodeFault::NotHeard => None,
-    };
     let calm = match check.phase {
         Phase::RollingOut => None,
         Phase::Calm => Some(Ago::beginning(seen.ages.phase_ms, check.window_ms)),
-        // It stayed calm until the first node had the fault.
-        _ => Some(Ago::ending(
-            seen.fault
-                .values()
-                .filter_map(started)
-                .max()
-                .unwrap_or(seen.ages.phase_ms),
-            check.window_ms,
-        )),
+        _ => calm_until_ago(seen).map(|ago| Ago::ending(ago, check.window_ms)),
     };
     let fault = check.fault.as_ref().and_then(|fault| {
         match ran(&seen.fault, &fault.action, fault.window_ms) {
@@ -467,13 +457,29 @@ pub fn windows_ago(check: &CheckRecord, seen: &Seen) -> WindowsAgo {
     }
 }
 
+/// How long ago the first node had the fault, which is when the calm ended.
+/// `None` when a node that can't say may have been the first.
+fn calm_until_ago(seen: &Seen) -> Option<u64> {
+    let mut first_start = None::<u64>;
+    for node in seen.fault.values() {
+        match *node {
+            NodeFault::NotThere => {}
+            NodeFault::Active { started_ago_ms } | NodeFault::Over { started_ago_ms, .. } => {
+                first_start = first_start.max(Some(started_ago_ms));
+            }
+            NodeFault::OverSinceReboot | NodeFault::NotHeard => return None,
+        }
+    }
+    Some(first_start.unwrap_or(seen.ages.phase_ms))
+}
+
 /// How the fault's start went, over all its nodes.
 enum Ran {
     /// At least one node never had it.
     NotEverywhere,
     /// Every node had it at once. It began when the last one started.
     Started { started_ago_ms: u64 },
-    /// It was over on some node before its time.
+    /// It was over on some node before its time, or nobody can tell.
     Short,
 }
 
@@ -484,6 +490,8 @@ fn ran(fault: &BTreeMap<NodeId, NodeFault>, action: &StoredFaultAction, window_m
     for node in fault.values() {
         match *node {
             NodeFault::NotThere | NodeFault::NotHeard => missing = true,
+            // Never missing: that would order it again.
+            NodeFault::OverSinceReboot => return Ran::Short,
             NodeFault::Active { started_ago_ms } => {
                 last_start = Some(last_start.map_or(started_ago_ms, |ago| ago.min(started_ago_ms)));
             }
@@ -1081,6 +1089,50 @@ mod tests {
         );
     }
 
+    /// It had the fault and can't say for how long, or since when. Ordering it
+    /// again would break the node a second time.
+    #[test]
+    fn a_node_that_rebooted_ends_the_check_and_never_gets_the_fault_again() {
+        let active = NodeFault::Active {
+            started_ago_ms: 30_000,
+        };
+        for phase in [Phase::FaultStarting, Phase::FaultClearing] {
+            let check = check(phase);
+            let now = check.windows.calm.unwrap().until_unix_ms + 40_000;
+            let with = |other| on_nodes(now, &[NodeFault::OverSinceReboot, other]);
+            assert_eq!(step_at(&check, ALLOWED, &with(active)), Step::ClearFault);
+
+            let others = match phase {
+                Phase::FaultStarting => vec![NodeFault::OverSinceReboot, NodeFault::NotThere],
+                _ => vec![NodeFault::OverSinceReboot],
+            };
+            for other in others {
+                let seen = with(other);
+                let step = step_at(&check, ALLOWED, &seen);
+                assert_eq!(doubt_of(&step), Some(&Doubt::FaultEndedEarly), "{other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_calm_windows_end_isnt_guessed_from_the_other_nodes() {
+        let check = check(Phase::FaultClearing);
+        let over = NodeFault::Over {
+            started_ago_ms: 90_000,
+            ended_ago_ms: 10_000,
+        };
+        for cant_say in [NodeFault::OverSinceReboot, NodeFault::NotHeard] {
+            let seen = on_nodes(START, &[over, cant_say]);
+            let lie = windows_ago(&check, &seen);
+            assert_eq!((lie.calm, lie.fault), (None, None), "{cant_say:?}");
+        }
+        assert!(
+            windows_ago(&check, &on_nodes(START, &[over]))
+                .calm
+                .is_some()
+        );
+    }
+
     #[test]
     fn a_window_that_ended_with_no_leader_is_judged_late_but_not_too_late() {
         let check = without_fault(Phase::Calm);
@@ -1653,6 +1705,8 @@ mod tests {
         ended: Option<u64>,
         silent_until: u64,
         starts: u32,
+        /// The machine rebooted after the fault had started.
+        rebooted_since: bool,
         /// The newest leader that has asked it. It obeys no older one.
         term: u64,
     }
@@ -1689,6 +1743,9 @@ mod tests {
             }
             if now < self.silent_until {
                 return NodeFault::NotHeard;
+            }
+            if self.rebooted_since {
+                return NodeFault::OverSinceReboot;
             }
             match (self.started, self.ended) {
                 (None, _) => NodeFault::NotThere,
@@ -1743,6 +1800,8 @@ mod tests {
         Silent(usize, u64),
         /// A node's Bun restarts, which ends its fault.
         Restarts(usize),
+        /// A node's machine reboots, and is silent for this many seconds.
+        Reboots(usize, u64),
         /// Whatever a leader tells this node now gets lost.
         OrderLost(usize),
         /// From now on the cluster's rules refuse the fault.
@@ -1764,6 +1823,7 @@ mod tests {
             1 => (1_u64..90).prop_map(Trouble::NoLeader),
             1 => (0_usize..2, 1_u64..400).prop_map(|(n, s)| Trouble::Silent(n, s)),
             1 => (0_usize..2).prop_map(Trouble::Restarts),
+            1 => (0_usize..2, 1_u64..120).prop_map(|(n, s)| Trouble::Reboots(n, s)),
             1 => (0_usize..2).prop_map(Trouble::OrderLost),
             1 => Just(Trouble::FaultRefused),
             1 => (1_u64..900).prop_map(Trouble::MachineDies),
@@ -1784,6 +1844,7 @@ mod tests {
             1 => Just(Trouble::DiesAfterActing),
             1 => (0_usize..2, 1_u64..400).prop_map(|(n, s)| Trouble::Silent(n, s)),
             1 => (0_usize..2).prop_map(Trouble::Restarts),
+            1 => (0_usize..2, 1_u64..120).prop_map(|(n, s)| Trouble::Reboots(n, s)),
             2 => (0_usize..2).prop_map(Trouble::OrderLost),
             1 => Just(Trouble::FaultRefused),
         ]
@@ -1906,6 +1967,15 @@ mod tests {
                         nodes[node].ended = Some(now);
                     }
                 }
+                Trouble::Reboots(node, seconds) => {
+                    let node = &mut nodes[node];
+                    node.says(now);
+                    node.silent_until = now + seconds * 1_000;
+                    if node.started.is_some() {
+                        node.rebooted_since = true;
+                        node.ended = node.ended.or(Some(now));
+                    }
+                }
             }
             if elect {
                 leader = next_leader(&leader, &mut members, &checks, now);
@@ -1999,7 +2069,7 @@ mod tests {
                         if let (Some(before), false) = (lie.before, stale) {
                             prop_assert!(now - before.until_ms <= START + 1_000);
                         }
-                        if let (Some(calm), Ending::Judge, false) = (lie.calm, &ending, stale) {
+                        if let (Some(calm), false) = (lie.calm, stale) {
                             prop_assert_eq!(calm.from_ms - calm.until_ms, WINDOW);
                             prop_assert!(now - calm.from_ms >= calm_since.unwrap());
                             for node in &nodes {
@@ -2063,10 +2133,11 @@ mod tests {
         Ok(())
     }
 
-    /// Random courses hardly ever got here, so here it is by hand. Member 2 restarts while nobody has led for an hour and
-    /// a half, so it takes the phase for a young one and orders the fault.
-    /// Member 0 knows that the phase is over two hours old. It ended the
-    /// check at once, and the fault ran on.
+    /// Random courses hardly ever got here, so here it is by hand. Member 2
+    /// restarts while nobody has led for an hour and a half, so it takes the
+    /// phase for a young one and orders the fault. Member 0 knows that the
+    /// phase is over two hours old. It ended the check at once, and the fault
+    /// ran on.
     #[test]
     fn a_fault_ordered_by_a_restarted_leader_is_cleared_by_the_next_one() {
         // The calm window ends, and the fault would be ordered next.
@@ -2084,7 +2155,6 @@ mod tests {
 
     /// The old leader knows of the fault that's due, and not of the verdict. A
     /// node that obeyed it would start the fault with nobody left to clear it.
-    /// Random courses take thousands of tries to get here.
     #[test]
     fn a_leader_that_lost_cant_start_the_fault_after_the_verdict() {
         let calm = [Trouble::Nothing; CALM_TICKS];
