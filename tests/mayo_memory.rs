@@ -342,7 +342,6 @@ async fn rollup_reads_stay_flat_as_history_grows() {
     const BLOCKS: u64 = 4;
     let origin = start_of_current_minute() - BLOCKS * BLOCK_MINUTES * 60;
 
-    let mut cluster_metric = Vec::new();
     let mut aggregates = Vec::new();
     let mut owned = Vec::new();
     let mut names = Vec::new();
@@ -360,15 +359,11 @@ async fn rollup_reads_stay_flat_as_history_grows() {
         let start = end - 300;
 
         let rows = store
-            .query_cluster_metric("app_cpu_percent", start, end)
+            .query_cluster_aggregates("app_cpu_percent", start, end)
             .await
             .unwrap();
         assert_eq!(rows.len(), 5 * SERIES / 2);
         drop(rows);
-        cluster_metric.push((
-            hours,
-            peak_of(store.query_cluster_metric("app_cpu_percent", start, end)).await,
-        ));
         aggregates.push((
             hours,
             peak_of(store.query_cluster_aggregates("app_cpu_percent", start, end)).await,
@@ -382,7 +377,6 @@ async fn rollup_reads_stay_flat_as_history_grows() {
     }
 
     assert_flat(&[
-        ("a cluster metric's last five minutes", &cluster_metric),
         ("cluster aggregates for the autoscaler", &aggregates),
         ("owned rollup rows for the fan-out", &owned),
         ("rollup metric names", &names),

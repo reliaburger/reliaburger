@@ -20,9 +20,7 @@ use super::scan::{
     ParquetSource, ParquetTable, SourceIndex, batch_time_range, list_local, list_local_off_runtime,
     streaming_session,
 };
-use super::store::{
-    ALL_QUERY_ROW_LIMIT, dir_has_parquet_off_runtime, next_flush_counter, write_batch_parquet,
-};
+use super::store::{dir_has_parquet_off_runtime, next_flush_counter, write_batch_parquet};
 use super::types::MayoError;
 
 /// Cap on un-flushed buffered rollup rows. A council member receives rollups
@@ -208,7 +206,7 @@ impl RollupStore {
     /// `seen_windows` is process-local and starts empty after a restart, while
     /// the flushed Parquet already holds prior windows. A reassigned worker
     /// re-sending a `(node, window)` that was flushed before the restart would
-    /// then be ingested a second time, doubling `query_cluster_metric` sums for
+    /// then be ingested a second time, doubling `query_cluster_aggregates` sums for
     /// that window. Loading the distinct `(node_id, timestamp)` pairs within the
     /// idempotency horizon once at startup closes that gap. Call after `new()`
     /// and before the first ingest.
@@ -450,7 +448,7 @@ impl RollupStore {
     ///
     /// ```ignore
     /// let snapshot = rollups.read().await.snapshot().await?;
-    /// let rows = snapshot.query_cluster_metric("cpu", start, end).await?;
+    /// let rows = snapshot.query_cluster_aggregates("cpu", start, end).await?;
     /// ```
     ///
     /// The rollups table is streamed per query and pruned by each query's
@@ -517,28 +515,6 @@ impl RollupStore {
             .await?
             .query_owned_page(metric_name, start, end)
             .await
-    }
-
-    /// See [`RollupSnapshot::query_cluster_metric`].
-    pub async fn query_cluster_metric(
-        &self,
-        metric_name: &str,
-        start: u64,
-        end: u64,
-    ) -> Result<Vec<(u64, String, String, f64)>, MayoError> {
-        self.snapshot()
-            .await?
-            .query_cluster_metric(metric_name, start, end)
-            .await
-    }
-
-    /// See [`RollupSnapshot::query_all`].
-    pub async fn query_all(
-        &self,
-        start: u64,
-        end: u64,
-    ) -> Result<Vec<(u64, String, String, f64)>, MayoError> {
-        self.snapshot().await?.query_all(start, end).await
     }
 
     /// See [`RollupSnapshot::query_cluster_aggregates`].
@@ -786,53 +762,6 @@ impl RollupSnapshot {
         })
     }
 
-    /// Query cluster-wide aggregated metrics by name and time range.
-    ///
-    /// Returns (timestamp, metric_name, labels, sum) tuples aggregated
-    /// across all nodes, oldest first, at most [`ALL_QUERY_ROW_LIMIT`] of
-    /// them, the newest. For averages, callers can also retrieve count
-    /// via `query_sql`.
-    pub async fn query_cluster_metric(
-        &self,
-        metric_name: &str,
-        start: u64,
-        end: u64,
-    ) -> Result<Vec<(u64, String, String, f64)>, MayoError> {
-        // Escape the name: it is interpolated into SQL. Without this a
-        // crafted name could drop the time/name predicates (OBS1).
-        let metric_name = crate::mayo::store::escape_sql_literal(metric_name);
-        let sql = format!(
-            "SELECT timestamp, metric_name, labels, SUM(sum_val) as total_sum \
-             FROM rollups \
-             WHERE metric_name = '{metric_name}' \
-             AND timestamp >= {start} AND timestamp <= {end} \
-             GROUP BY timestamp, metric_name, labels \
-             ORDER BY timestamp DESC LIMIT {ALL_QUERY_ROW_LIMIT}"
-        );
-        // Newest first under the limit, then back to oldest first: without
-        // a limit one request returned the whole rollup retention (#2382).
-        let mut rows = self.query_sql(&sql).await?;
-        rows.reverse();
-        Ok(rows)
-    }
-
-    /// Every series' cluster sums in `[start, end]`, oldest first, at most
-    /// 10,000 rows.
-    pub async fn query_all(
-        &self,
-        start: u64,
-        end: u64,
-    ) -> Result<Vec<(u64, String, String, f64)>, MayoError> {
-        let sql = format!(
-            "SELECT timestamp, metric_name, labels, SUM(sum_val) as total_sum \
-             FROM rollups \
-             WHERE timestamp >= {start} AND timestamp <= {end} \
-             GROUP BY timestamp, metric_name, labels \
-             ORDER BY timestamp LIMIT 10000"
-        );
-        self.query_sql(&sql).await
-    }
-
     /// Query cluster-wide aggregated metrics with full aggregate info.
     ///
     /// Returns (timestamp, metric_name, labels, min, max, sum, count)
@@ -1015,6 +944,23 @@ mod tests {
         );
     }
 
+    /// A metric's cluster sums in `[start, end]` as `(timestamp, sum)`,
+    /// oldest first, through the read the autoscaler uses.
+    async fn cluster_sums(
+        store: &RollupStore,
+        name: &str,
+        start: u64,
+        end: u64,
+    ) -> Vec<(u64, f64)> {
+        store
+            .query_cluster_aggregates(name, start, end)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|aggregate| (aggregate.timestamp, aggregate.sum))
+            .collect()
+    }
+
     fn test_store() -> (RollupStore, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let store = RollupStore::new(dir.path().to_path_buf());
@@ -1067,13 +1013,6 @@ mod tests {
         std::fs::write(directory.join("rollup_999999.parquet"), b"not parquet").unwrap();
     }
 
-    fn canonical_rows(rows: &[(u64, String, String, f64)]) -> String {
-        assert!(rows.windows(2).all(|pair| pair[0].0 <= pair[1].0));
-        let mut lines: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
-        lines.sort();
-        lines.join("\n")
-    }
-
     fn canonical_debug<T: std::fmt::Debug>(rows: &[T]) -> String {
         let mut lines: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
         lines.sort();
@@ -1089,32 +1028,6 @@ mod tests {
         golden_rollups(&mut store, directory.path()).await;
         let unbounded = i64::MAX as u64;
         let mut report = Vec::new();
-        report.push(format!(
-            "## cluster cpu unbounded\n{}",
-            canonical_rows(
-                &store
-                    .query_cluster_metric("cpu", 0, unbounded)
-                    .await
-                    .unwrap()
-            )
-        ));
-        report.push(format!(
-            "## cluster mem window\n{}",
-            canonical_rows(
-                &store
-                    .query_cluster_metric("mem", 60_120, 60_300)
-                    .await
-                    .unwrap()
-            )
-        ));
-        report.push(format!(
-            "## all unbounded\n{}",
-            canonical_rows(&store.query_all(0, unbounded).await.unwrap())
-        ));
-        report.push(format!(
-            "## all window\n{}",
-            canonical_rows(&store.query_all(60_240, 60_420).await.unwrap())
-        ));
         report.push(format!(
             "## aggregates disk\n{}",
             canonical_debug(
@@ -1302,10 +1215,10 @@ mod tests {
         store.ingest(&make_rollup("n1", 1000, "cpu", 42.0));
         store.flush().await.unwrap();
 
-        let results = store.query_cluster_metric("cpu", 0, 9999).await.unwrap();
+        let results = cluster_sums(&store, "cpu", 0, 9999).await;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].0, 1000);
-        assert_eq!(results[0].3, 42.0);
+        assert_eq!(results[0].1, 42.0);
     }
 
     #[tokio::test]
@@ -1313,9 +1226,9 @@ mod tests {
         let (mut store, _dir) = test_store();
         store.ingest(&make_rollup("n1", 1000, "cpu", 42.0));
         // Don't flush — query should still see buffer data
-        let results = store.query_cluster_metric("cpu", 0, 9999).await.unwrap();
+        let results = cluster_sums(&store, "cpu", 0, 9999).await;
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].3, 42.0);
+        assert_eq!(results[0].1, 42.0);
     }
 
     /// M17: after a restart, a re-sent (node, window) that was already flushed
@@ -1340,12 +1253,9 @@ mod tests {
         restarted.flush().await.unwrap();
 
         // The sum reflects the single ingest, not double.
-        let results = restarted
-            .query_cluster_metric("cpu", 0, 9999)
-            .await
-            .unwrap();
+        let results = cluster_sums(&restarted, "cpu", 0, 9999).await;
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].3, 42.0);
+        assert_eq!(results[0].1, 42.0);
     }
 
     #[tokio::test]
@@ -1356,10 +1266,10 @@ mod tests {
         store.ingest(&make_rollup("n3", 1000, "cpu", 30.0));
         store.flush().await.unwrap();
 
-        let results = store.query_cluster_metric("cpu", 0, 9999).await.unwrap();
+        let results = cluster_sums(&store, "cpu", 0, 9999).await;
         assert_eq!(results.len(), 1);
         // SUM across nodes: 10 + 20 + 30 = 60
-        assert_eq!(results[0].3, 60.0);
+        assert_eq!(results[0].1, 60.0);
     }
 
     #[tokio::test]
@@ -1390,9 +1300,9 @@ mod tests {
         store.ingest(&make_rollup("n1", 300, "cpu", 3.0));
         store.flush().await.unwrap();
 
-        let results = store.query_cluster_metric("cpu", 150, 250).await.unwrap();
+        let results = cluster_sums(&store, "cpu", 150, 250).await;
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].3, 2.0);
+        assert_eq!(results[0].1, 2.0);
     }
 
     #[tokio::test]
@@ -1401,20 +1311,14 @@ mod tests {
         store.ingest(&make_rollup("n1", 1000, "cpu", 42.0));
         store.flush().await.unwrap();
 
-        let results = store
-            .query_cluster_metric("nonexistent", 0, 9999)
-            .await
-            .unwrap();
+        let results = cluster_sums(&store, "nonexistent", 0, 9999).await;
         assert!(results.is_empty());
     }
 
     #[tokio::test]
     async fn empty_store_returns_empty() {
         let (store, _dir) = test_store();
-        let results = store
-            .query_cluster_metric("anything", 0, 9999)
-            .await
-            .unwrap();
+        let results = cluster_sums(&store, "anything", 0, 9999).await;
         assert!(results.is_empty());
     }
 
@@ -1441,39 +1345,9 @@ mod tests {
         store.ingest(&make_rollup("n2", 1000, "cpu", 20.0));
         store.flush().await.unwrap();
 
-        let results = store.query_cluster_metric("cpu", 0, 9999).await.unwrap();
+        let results = cluster_sums(&store, "cpu", 0, 9999).await;
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].3, 30.0);
-    }
-
-    #[tokio::test]
-    async fn cluster_metric_query_neutralises_sql_injection() {
-        // OBS1: a crafted metric name must not drop the predicate and leak
-        // every metric. With escaping, the injected string is looked up
-        // literally (matching nothing), not executed as SQL.
-        let (mut store, _dir) = test_store();
-        // One node reports both metrics for the same window in a single rollup.
-        let mut rollup = make_rollup("n1", 1000, "cpu", 10.0);
-        rollup.entries.push(
-            make_rollup("n1", 1000, "secret_metric", 99.0)
-                .entries
-                .remove(0),
-        );
-        store.ingest(&rollup);
-        store.flush().await.unwrap();
-
-        let injected = store
-            .query_cluster_metric("x' OR '1'='1", 0, 9999)
-            .await
-            .unwrap();
-        assert!(
-            injected.is_empty(),
-            "injection must match nothing, got {injected:?}"
-        );
-
-        // The benign path still works.
-        let ok = store.query_cluster_metric("cpu", 0, 9999).await.unwrap();
-        assert_eq!(ok.len(), 1);
+        assert_eq!(results[0].1, 30.0);
     }
 
     #[tokio::test]
@@ -1540,9 +1414,9 @@ mod tests {
         assert!(!second, "duplicate (node, window) must be dropped");
 
         store.flush().await.unwrap();
-        let results = store.query_cluster_metric("cpu", 0, 9999).await.unwrap();
+        let results = cluster_sums(&store, "cpu", 0, 9999).await;
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].3, 42.0, "value must not double to 84");
+        assert_eq!(results[0].1, 42.0, "value must not double to 84");
     }
 
     #[tokio::test]
@@ -1584,9 +1458,9 @@ mod tests {
 
         // Restart over the same dir.
         let mut store = RollupStore::new(dir.path().to_path_buf());
-        let prior = store.query_cluster_metric("cpu", 0, 9999).await.unwrap();
+        let prior = cluster_sums(&store, "cpu", 0, 9999).await;
         assert_eq!(prior.len(), 1, "persisted rollups not reloaded on restart");
-        assert_eq!(prior[0].3, 30.0);
+        assert_eq!(prior[0].1, 30.0);
 
         store.ingest(&make_rollup("n3", 1000, "cpu", 30.0));
         store.flush().await.unwrap();
@@ -1611,24 +1485,6 @@ mod tests {
             "buffer grew past the cap: {}",
             store.buffer_len()
         );
-    }
-
-    /// #2382: a rollup query by name over all time had no row bound.
-    /// It keeps the newest `ALL_QUERY_ROW_LIMIT` sums, oldest first.
-    #[tokio::test]
-    async fn a_named_rollup_query_returns_at_most_the_row_limit() {
-        let (mut store, _dir) = test_store();
-        let total = crate::mayo::store::ALL_QUERY_ROW_LIMIT as u64 + 50;
-        for minute in 1..=total {
-            store.ingest(&make_rollup("n1", minute * 60, "cpu", 1.0));
-        }
-        let rows = store
-            .query_cluster_metric("cpu", 0, i64::MAX as u64)
-            .await
-            .unwrap();
-        assert_eq!(rows.len(), crate::mayo::store::ALL_QUERY_ROW_LIMIT);
-        assert_eq!(rows.last().unwrap().0, total * 60, "newest kept");
-        assert!(rows.windows(2).all(|pair| pair[0].0 < pair[1].0));
     }
 
     /// #2451: a member refused any cluster query over 10,000 contributions,
@@ -1720,19 +1576,16 @@ mod tests {
         let pending = store.take_flush_batch().unwrap().unwrap();
         store.ingest(&make_rollup("n1", 120, "cpu", 2.0));
         assert_eq!(store.buffer_len(), 2);
-        let sums = |rows: Vec<(u64, String, String, f64)>| -> Vec<(u64, f64)> {
-            rows.into_iter().map(|row| (row.0, row.3)).collect()
-        };
-        let before = store.query_cluster_metric("cpu", 0, 1_000).await.unwrap();
-        assert_eq!(sums(before), [(60, 1.0), (120, 2.0)]);
+        let before = cluster_sums(&store, "cpu", 0, 1_000).await;
+        assert_eq!(before, [(60, 1.0), (120, 2.0)]);
 
         write_rollup_pending(&pending).await.unwrap();
         // Written but not yet completed: still read once, from memory.
-        let during = store.query_cluster_metric("cpu", 0, 1_000).await.unwrap();
-        assert_eq!(sums(during), [(60, 1.0), (120, 2.0)]);
+        let during = cluster_sums(&store, "cpu", 0, 1_000).await;
+        assert_eq!(during, [(60, 1.0), (120, 2.0)]);
         store.complete_flush(&pending);
-        let after = store.query_cluster_metric("cpu", 0, 1_000).await.unwrap();
-        assert_eq!(sums(after), [(60, 1.0), (120, 2.0)]);
+        let after = cluster_sums(&store, "cpu", 0, 1_000).await;
+        assert_eq!(after, [(60, 1.0), (120, 2.0)]);
         assert_eq!(store.buffer_len(), 1);
     }
 
@@ -1749,10 +1602,7 @@ mod tests {
         flush_off_lock(&store).await.unwrap();
         assert_eq!(store.read().await.buffer_len(), 0);
         let reopened = RollupStore::new(dir.path().to_path_buf());
-        let rows = reopened
-            .query_cluster_metric("cpu", 0, 1_000)
-            .await
-            .unwrap();
+        let rows = cluster_sums(&reopened, "cpu", 0, 1_000).await;
         assert_eq!(rows.len(), 1);
     }
 
@@ -1766,7 +1616,7 @@ mod tests {
             store.ingest(&make_rollup("n1", minute * 60, "cpu", 1.0));
         }
         assert_eq!(store.buffer_len(), 100);
-        let rows = store.query_cluster_metric("cpu", 0, 100_000).await.unwrap();
+        let rows = cluster_sums(&store, "cpu", 0, 100_000).await;
         assert_eq!(rows.first().unwrap().0, 151 * 60);
         assert_eq!(rows.last().unwrap().0, 250 * 60);
     }
@@ -1782,9 +1632,9 @@ mod tests {
         // Drop a corrupt file alongside the good one.
         std::fs::write(dir.path().join("rollup_999999.parquet"), b"not parquet").unwrap();
 
-        let results = store.query_cluster_metric("cpu", 0, 9999).await.unwrap();
+        let results = cluster_sums(&store, "cpu", 0, 9999).await;
         assert_eq!(results.len(), 1, "corrupt file broke an unrelated query");
-        assert_eq!(results[0].3, 10.0);
+        assert_eq!(results[0].1, 10.0);
     }
 
     #[tokio::test]

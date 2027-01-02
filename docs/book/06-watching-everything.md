@@ -841,7 +841,7 @@ Streaming bounded the memory a query *works* in. It didn't bound what a query *r
 The fix is one rule, applied to logs and metrics alike. Every query has a row cap, a maximum, and a deadline, and an answer that hits a cap the caller didn't choose says so.
 
 - A log query with no tail now returns the newest `DEFAULT_LOG_QUERY_ROWS` (10,000) lines; a tail above `MAX_LOG_QUERY_ROWS` (100,000) is clamped. The SQL always carries the `ORDER BY sequence DESC LIMIT n` that `--tail` used to add, which DataFusion runs as a top-k: it keeps n rows and drops the rest as they stream past. The query also runs under the 256 MiB memory pool that `/v1/logs/sql` already had.
-- `/v1/metrics?name=X` keeps the newest 10,000 rows, the same newest-first-then-flip trick the per-app query uses. So does the rollup store's query by name.
+- `/v1/metrics?name=X` keeps the newest 10,000 rows, the same newest-first-then-flip trick the per-app query uses.
 - `/v1/metrics/keys` lists the names seen in the last hour (`METRIC_NAMES_WINDOW_SECS`) instead of every name in seven days of files.
 - Every user-driven query runs inside `tokio::time::timeout` with an 8-second deadline, under the fan-out's 10-second wait, so a node says "narrow the query" before the caller gives up on it.
 

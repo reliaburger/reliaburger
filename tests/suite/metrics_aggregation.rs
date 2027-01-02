@@ -19,6 +19,24 @@ use reliaburger::mayo::types::{MetricKey, Sample};
 use reliaburger::meat::NodeId;
 use reliaburger::reporting::assignment::assign_parent;
 
+/// One store's sums of `name` over all time, a row per minute and series:
+/// what a council member holds for the cluster, read the way the
+/// autoscaler reads it.
+async fn cluster_sum_rows(store: &RollupStore, name: &str) -> Vec<MetricsQueryRow> {
+    store
+        .query_cluster_aggregates(name, 0, i64::MAX as u64)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|aggregate| MetricsQueryRow {
+            timestamp: aggregate.timestamp,
+            metric_name: aggregate.metric_name,
+            labels: aggregate.labels,
+            value: aggregate.sum,
+        })
+        .collect()
+}
+
 /// 5-node cluster with deterministic metrics. Verify hierarchical
 /// aggregation correctness via the full pipeline: generate rollups
 /// from local MayoStores, ingest into council RollupStores (one per
@@ -81,19 +99,7 @@ async fn five_node_cluster_hierarchical_aggregation() {
     let mut all_rows = Vec::new();
     for store in &rollup_stores {
         let s = store.read().await;
-        let results = s
-            .query_cluster_metric("cpu_usage", 0, u64::MAX)
-            .await
-            .unwrap();
-        let rows: Vec<MetricsQueryRow> = results
-            .into_iter()
-            .map(|(ts, name, labels, val)| MetricsQueryRow {
-                timestamp: ts,
-                metric_name: name,
-                labels,
-                value: val,
-            })
-            .collect();
+        let rows = cluster_sum_rows(&s, "cpu_usage").await;
         all_rows.push(rows);
     }
 
@@ -196,19 +202,7 @@ async fn partial_results_when_aggregator_down() {
     let mut available_rows = Vec::new();
     for idx in [0, 2] {
         let s = rollup_stores[idx].read().await;
-        let results = s
-            .query_cluster_metric("cpu_usage", 0, u64::MAX)
-            .await
-            .unwrap();
-        let rows: Vec<MetricsQueryRow> = results
-            .into_iter()
-            .map(|(ts, name, labels, val)| MetricsQueryRow {
-                timestamp: ts,
-                metric_name: name,
-                labels,
-                value: val,
-            })
-            .collect();
+        let rows = cluster_sum_rows(&s, "cpu_usage").await;
         available_rows.push(rows);
     }
 
@@ -293,11 +287,11 @@ async fn backfill_after_reassignment_neither_drops_nor_double_counts() {
         "already-held minutes drop, missing minutes ingest"
     );
     store_a.flush().await.unwrap();
-    let rows_a = store_a
-        .query_cluster_metric("cpu_usage", 0, u64::MAX)
-        .await
-        .unwrap();
-    let mut minutes_a: Vec<(u64, f64)> = rows_a.iter().map(|(ts, _, _, v)| (*ts, *v)).collect();
+    let rows_a = cluster_sum_rows(&store_a, "cpu_usage").await;
+    let mut minutes_a: Vec<(u64, f64)> = rows_a
+        .iter()
+        .map(|row| (row.timestamp, row.value))
+        .collect();
     minutes_a.sort_unstable_by_key(|(ts, _)| *ts);
     assert_eq!(
         minutes_a,

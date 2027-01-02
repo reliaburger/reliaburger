@@ -222,10 +222,13 @@ async fn rollup_files_from_datafusion_55_still_answer_queries_and_dedupe() {
         !rollups.ingest(&resent),
         "the old file's window was not seen"
     );
-    let rows = rollups.query_all(START, START + 60).await.unwrap();
+    let rows = rollups
+        .query_owned_rows(None, START, START + 60)
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].1, "node_cpu_usage_percent");
-    assert_eq!(rows[0].3, 20.0);
+    assert_eq!(rows[0].row.metric_name, "node_cpu_usage_percent");
+    assert_eq!(rows[0].row.value, 20.0);
     let aggregates = rollups
         .query_cluster_aggregates("node_cpu_usage_percent", START, START + 60)
         .await
