@@ -17,7 +17,9 @@ there and reviewr hears about it.
   council node can show it. The pages need one sentence each. The metrics answer
   has a list of warnings already, but none that fits, so `QueryWarning` gets a
   variant, `OnlyThisNode { node_id }`. `relish` reads that list, so it's a change
-  of an API answer and has to be in by 24 January.
+  of an API answer and has to be in by 24 January. It needs no bump: nodes send
+  each other rows only, and the node that was asked adds the warnings. Laptop's
+  #3434 makes `relish` survive a warning it doesn't know.
 - **A restore and a move use #3527's check,** in the same pull request if each
   needs only a call. By reading, they do: before the restore in
   `src/bun/agent/commands.rs`, and in `source_refusal` and `target_refusal` in
@@ -95,7 +97,7 @@ pub struct WorkloadKeys {
     /// The key that signs new tokens.
     pub active: WorkloadKey,
     /// Replaced keys that still verify until their `not_after`.
-    pub retiring: Vec<RetiringOidcKey>,
+    pub retiring: Vec<RetiringWorkloadKey>,
 }
 
 #[serde(deny_unknown_fields)]
@@ -105,10 +107,23 @@ pub struct WorkloadKey {
     /// Ed25519 public key bytes.
     pub public_key_der: Vec<u8>,
 }
+
+#[serde(deny_unknown_fields)]
+pub struct RetiringWorkloadKey {
+    /// The `kid` its tokens declare.
+    pub key_id: String,
+    /// Ed25519 public key bytes.
+    pub public_key_der: Vec<u8>,
+    /// Unix seconds after which its tokens are refused.
+    pub not_after: u64,
+}
 ```
 
-`RetiringOidcKey` exists and is part of the stored state too. `SecurityView` is
-only kept in memory, so the state format doesn't change.
+The retiring keys have a type of their own (laptop's wish), so that a change to
+the stored `RetiringOidcKey` doesn't change what nodes send each other.
+`SecurityView` is only kept in memory, so the state format doesn't change.
+Laptop writes the `protocol` bump on top of this branch, and wants the finished
+code by about 20 January.
 
 It could be done without a new field, by sending the existing signing config
 with an empty private key. I advise against it: a key that looks present and
