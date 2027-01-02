@@ -54,7 +54,8 @@ struct {
 } cgroup_namespace_map SEC(".maps");
 
 /* A delegated task's cgroup -> its run identity (namespace plus job). Grants
- * that name a job key firewall_map on that identity, so they exist before any of the job's tasks does. */
+ * that name a job key firewall_map on that identity, so they exist before any
+ * of the job's tasks does. */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 65536);

@@ -63,7 +63,7 @@ impl Host {
         std::fs::write(
             self.state().join("owner.json"),
             serde_json::json!({
-                "version": 3,
+                "version": MAPS_VERSION,
                 "pin_directory": pins,
                 "cgroup_path": "/sys/fs/cgroup/private",
                 "phase": "Active",
@@ -734,4 +734,59 @@ fn every_kind_of_owner_says_what_it_is() {
     assert!(lines[3].starts_with("unrecorded"));
     assert!(lines[4].starts_with("unverifiable") && lines[4].contains("kept"));
     assert_eq!(lines[5], "unknown, kept: permission denied");
+}
+
+#[test]
+fn a_new_node_and_a_bun_with_its_own_rules_may_start() {
+    let host = Host::new();
+    refuse_foreign_rules(&host.state(), &host.pins("reliaburger-new")).unwrap();
+
+    let pins = host.stopped_owner("reliaburger-a");
+    refuse_foreign_rules(&host.state(), &pins).unwrap();
+}
+
+#[test]
+fn another_releases_rules_are_refused_with_both_formats() {
+    let host = Host::new();
+    let pins = host.stopped_owner("reliaburger-a");
+    let manifest = host.state().join("owner.json");
+    for other in [MAPS_VERSION - 1, MAPS_VERSION + 1] {
+        std::fs::write(
+            &manifest,
+            serde_json::json!({ "version": other }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            refuse_foreign_rules(&host.state(), &pins)
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "another release of Bun left its firewall rules here (format {other}, this one \
+                 uses {MAPS_VERSION}), and this one can't take them over: reboot this machine \
+                 and set it up in a new cluster"
+            )
+        );
+    }
+}
+
+#[test]
+fn rules_whose_data_directory_was_emptied_are_refused_until_a_reboot() {
+    let host = Host::new();
+    let pins = host.stopped_owner("reliaburger-a");
+    std::fs::remove_dir_all(host.data()).unwrap();
+    assert_eq!(
+        refuse_foreign_rules(&host.state(), &pins)
+            .unwrap_err()
+            .to_string(),
+        format!(
+            "an earlier Bun left its firewall rules in the kernel ({}), and its data directory \
+             is gone: reboot this machine to clear them, then start Bun again",
+            pins.display()
+        )
+    );
+    assert!(!host.data().exists(), "asking wrote something");
+
+    // A reboot clears bpffs.
+    std::fs::remove_dir_all(&pins).unwrap();
+    refuse_foreign_rules(&host.state(), &pins).unwrap();
 }

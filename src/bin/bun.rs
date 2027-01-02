@@ -1722,10 +1722,6 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         config.runtime.stop_confirmation_timeout(),
     )
     .await?;
-    // Housekeeping before recovery: a failure leaves files, never a workload.
-    if let Err(error) = runtime.remove_owner_leftovers().await {
-        reliaburger::diag!("bun: cannot tidy runtime owner leftovers: {error}");
-    }
     #[cfg(target_os = "linux")]
     let (durable_discovery, durable_kernel) = match &runtime {
         AnyGrill::Runc(runtime) if runtime.is_rootless() => {
@@ -1758,6 +1754,24 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         anyhow::bail!(
             "durable ownership requires its original runtime and enforcement mode; refusing a mode change"
         );
+    }
+    // Ask before tidying up: a start that can't take over the kernel's rules
+    // leaves the runtime's files and the rules as they are.
+    if durable_kernel {
+        let directory = data_base.clone();
+        tokio::task::spawn_blocking(move || {
+            let directory = std::fs::canonicalize(&directory)?;
+            reliaburger::onion::kernel_owners::refuse_foreign_rules(
+                &directory.join("kernel-policy"),
+                &reliaburger::onion::kernel_owners::pin_directory_for(&directory),
+            )
+        })
+        .await
+        .context("kernel rules check task failed")??;
+    }
+    // Housekeeping before recovery: a failure leaves files, never a workload.
+    if let Err(error) = runtime.remove_owner_leftovers().await {
+        reliaburger::diag!("bun: cannot tidy runtime owner leftovers: {error}");
     }
     // DNS is a workload capability, not a best-effort side task. Select the
     // runtime first so we can derive its reachable resolver address, give the

@@ -919,6 +919,12 @@
   },
   {
     "source": "tests/ebpf.rs",
+    "function": "persistent_policy_starts_after_a_refusal_and_a_reboot",
+    "binary": "reliaburger::ebpf",
+    "test": "persistent_policy_starts_after_a_refusal_and_a_reboot"
+  },
+  {
+    "source": "tests/ebpf.rs",
     "function": "a_v4_mapped_connect_to_a_vip_reaches_a_backend",
     "binary": "reliaburger::ebpf",
     "test": "a_v4_mapped_connect_to_a_vip_reaches_a_backend"

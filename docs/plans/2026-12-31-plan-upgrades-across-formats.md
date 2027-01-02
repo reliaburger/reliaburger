@@ -87,6 +87,7 @@ dropping it and letting replicas differ.
 | Gossip and reports | postcard | An envelope with a wide level field; one decoder per level |
 | Join, renewal, registry and receipt bodies | JSON | Accept a range |
 | Node records (instances, fences, leases, ledgers, volume and standby receipts) | JSON or binary, most with their own `SCHEMA` number | Read the previous schema; write by active level |
+| The kernel's pinned maps (`/sys/fs/bpf`) | C structs, with a number in `owner.json` | **No way across yet.** Before 1.0 Bun refuses another number and asks for a reboot and a new cluster. Within 1.x it needs one: a change of layout has to keep the old rules in force until the new ones are complete |
 | Council backups | JSON, sealed | Restorable by the next minor too |
 | Volume archives | Own header | Readable by every later 1.x: people keep these for months |
 | Cluster export | TOML, `format = 1` | Readable by every later 1.x |

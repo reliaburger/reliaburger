@@ -49,6 +49,11 @@ pub const PIN_PREFIX: &str = "reliaburger-";
 /// the old one: an unreadable record is reported, never acted on.
 const RECORD_VERSION: u32 = 3;
 
+/// What the pinned maps hold, as each ownership manifest records it. 4 names
+/// namespaces and sources with a [`crate::onion::identity::KernelIdentity`],
+/// where 3 had 32-bit numbers.
+pub const MAPS_VERSION: u32 = 4;
+
 /// Records and manifests are a few hundred bytes; refuse anything larger.
 const MAX_FILE_BYTES: u64 = 16384;
 
@@ -181,6 +186,43 @@ fn read_bounded(mut file: &File) -> io::Result<Vec<u8>> {
 fn read_manifest(state_directory: &Path) -> io::Result<serde_json::Value> {
     let file = open_regular(&state_directory.join("owner.json"))?;
     serde_json::from_slice(&read_bounded(&file)?).map_err(io::Error::other)
+}
+
+/// Refuse to start over firewall rules this Bun can't take over: another
+/// release's, or ones whose data directory was emptied without a reboot.
+///
+/// It only reads, so the caller can ask before it changes anything. Nothing
+/// else notices the second case in time: claiming the pins creates the state
+/// directory, and a start after the reboot would find that directory without
+/// a manifest and refuse for good.
+pub fn refuse_foreign_rules(state_directory: &Path, pin_directory: &Path) -> io::Result<()> {
+    match read_manifest(state_directory) {
+        Ok(manifest) => match manifest.get("version").and_then(|version| version.as_u64()) {
+            Some(version) if version != u64::from(MAPS_VERSION) => Err(io::Error::other(format!(
+                "another release of Bun left its firewall rules here (format {version}, \
+                     this one uses {MAPS_VERSION}), and this one can't take them over: reboot \
+                     this machine and set it up in a new cluster"
+            ))),
+            // The claim checks the rest of the manifest.
+            _ => Ok(()),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let pinned = match std::fs::read_dir(pin_directory) {
+                Ok(mut entries) => entries.next().transpose()?.is_some(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error),
+            };
+            if pinned {
+                return Err(io::Error::other(format!(
+                    "an earlier Bun left its firewall rules in the kernel ({}), and its data \
+                     directory is gone: reboot this machine to clear them, then start Bun again",
+                    pin_directory.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// The cgroup a state directory's manifest says its hooks are attached to,

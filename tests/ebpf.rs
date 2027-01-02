@@ -5717,6 +5717,29 @@ fn persistent_policy_never_recreates_a_missing_manifest() {
 
 #[test]
 #[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+fn persistent_policy_starts_after_a_refusal_and_a_reboot() {
+    assert!(ebpf_tests_enabled());
+    let owned = OwnedPolicyFixture::new();
+    drop(owned.load().unwrap());
+    // The data directory is emptied, and the kernel still holds the rules.
+    let state = owned.root.path().join("ownership");
+    std::fs::remove_dir_all(&state).unwrap();
+    let refusal = match owned.load() {
+        Ok(_) => "it started".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    let left_behind = state.exists();
+    // Removing only this fixture's pins stands in for the reboot.
+    for entry in std::fs::read_dir(&owned.pin).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    assert!(refusal.contains("reboot this machine"), "{refusal}");
+    assert!(!left_behind, "the refused start left its state directory");
+    assert!(owned.load().unwrap().is_attached());
+}
+
+#[test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
 fn persistent_policy_recovers_partial_startup_and_interrupted_retirement() {
     assert!(ebpf_tests_enabled());
     let owned = OwnedPolicyFixture::new();

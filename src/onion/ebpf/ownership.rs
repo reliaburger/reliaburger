@@ -13,16 +13,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{OnionEbpf, REQUIRED_MAPS, REQUIRED_PROGRAMS, check_prerequisites};
 use crate::file_lock::FileLock;
-use crate::onion::kernel_owners::{self, OwnerRecord};
+use crate::onion::kernel_owners::{self, MAPS_VERSION, OwnerRecord};
 
 #[path = "ownership/kernel.rs"]
 mod kernel;
 
 const ATTACH_TYPES: [u32; 4] = [10, 11, 14, 15];
-
-/// What the pinned maps hold. 4 names namespaces and sources with a
-/// [`crate::onion::identity::KernelIdentity`], where 3 had 32-bit numbers.
-const VERSION: u32 = 4;
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -97,6 +93,8 @@ fn claim(
         .ok_or_else(|| io::Error::other("cannot identify ownership cgroup"))?;
     let boot_id = crate::grill::process_owner::current_boot_id()?
         .ok_or_else(|| io::Error::other("kernel boot identity is unavailable"))?;
+    // Before the state directory exists, so a refused start leaves none.
+    kernel_owners::refuse_foreign_rules(state_directory, &pin_directory)?;
     let fresh = private_directory(state_directory)?;
     let state_directory = std::fs::canonicalize(state_directory)?;
     let lock = OpenOptions::new()
@@ -124,7 +122,7 @@ fn claim(
         }
     }
     let mut manifest = Manifest {
-        version: VERSION,
+        version: MAPS_VERSION,
         boot_id,
         cgroup_id,
         cgroup_path,
@@ -154,14 +152,8 @@ fn claim(
             }
             let original: Manifest = serde_json::from_slice(&bytes)?;
             manifest.phase = original.phase;
-            if original.version != manifest.version {
-                return Err(io::Error::other(format!(
-                    "another release of Bun left kernel policy here (format {}, this one \
-                     uses {}): reboot this machine, and start it with a new data directory",
-                    original.version, manifest.version
-                )));
-            }
-            if !crate::grill::process_owner::valid_boot_id(&original.boot_id)
+            if original.version != manifest.version
+                || !crate::grill::process_owner::valid_boot_id(&original.boot_id)
                 || original.state_directory != manifest.state_directory
                 || original.pin_directory != manifest.pin_directory
                 || original.cgroup_path != manifest.cgroup_path
