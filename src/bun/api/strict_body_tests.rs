@@ -29,6 +29,14 @@ fn case(path: &'static str, body: Value) -> Case {
     }
 }
 
+fn nested(path: &'static str, body: Value, pointer: &'static str) -> Case {
+    Case {
+        path,
+        body,
+        nested: pointer,
+    }
+}
+
 async fn post(app: &Router, token: &str, path: &str, body: &Value) -> (StatusCode, String) {
     let response = app
         .clone()
@@ -106,6 +114,66 @@ async fn token_and_join_token_bodies_refuse_a_surplus_key() {
                 json!({ "ttl_seconds": 600, "node_id": "node-9", "seed": false }),
             ),
             case("/v1/join-token/revoke", json!({ "node_id": "node-9" })),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn drain_move_failover_snapshot_and_exec_bodies_refuse_a_surplus_key() {
+    let drain = serde_json::to_value(DrainRequest {
+        timeout_secs: Some(60),
+        force: true,
+        move_volumes: true,
+    })
+    .unwrap();
+    let move_command = serde_json::to_value(crate::moves::MoveCommand {
+        app: "db".into(),
+        namespace: "default".into(),
+        replica: Some(0),
+        to: "node-2".into(),
+        mode: crate::moves::MoveMode::Cold,
+    })
+    .unwrap();
+    let restore = serde_json::to_value(crate::moves::RestoreCommand {
+        app: "db".into(),
+        namespace: "default".into(),
+        from: "s3://bucket/archive".into(),
+        archives: vec![crate::moves::RestoreChoice {
+            volume: "/data".into(),
+            manifest: "manifest.json".into(),
+        }],
+        to: Some("node-2".into()),
+        node_is_off: Some("node-1".into()),
+    })
+    .unwrap();
+    let failover = serde_json::to_value(crate::standby::failover::FailoverCommand {
+        app: "db".into(),
+        namespace: "default".into(),
+        to: Some("node-2".into()),
+        yes: true,
+    })
+    .unwrap();
+    check(
+        "strict-workloads",
+        vec![
+            case("/v1/nodes/node-1/drain", drain),
+            case("/v1/moves", move_command),
+            case("/v1/moves/restore", restore.clone()),
+            nested("/v1/moves/restore", restore, "/archives/0"),
+            case("/v1/volumes/failover", failover),
+            case(
+                "/v1/exec/web/default",
+                json!({ "command": ["true"], "instance": "web-0", "timeout_seconds": 5 }),
+            ),
+            case(
+                "/v1/snapshots/default/db",
+                json!({ "volume": "/data", "name": "nightly" }),
+            ),
+            case(
+                "/v1/snapshots/default/db/restore",
+                json!({ "name": "nightly", "volume": "/data" }),
+            ),
         ],
     )
     .await;

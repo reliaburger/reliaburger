@@ -13,6 +13,7 @@ use crate::council::{CouncilResponse, RaftRequest};
 
 /// The body of `POST /v1/nodes/{node}/drain`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DrainRequest {
     /// How long the drain may take before its status says it timed out;
     /// [`crate::cluster::drain::DEFAULT_TIMEOUT_SECS`] when absent.

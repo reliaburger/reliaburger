@@ -197,6 +197,7 @@ async fn forward_snapshot(
 }
 
 #[derive(serde::Deserialize, serde::Serialize, Default)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SnapshotCreateBody {
     /// Container mount path; omitted = every provisioned volume.
     pub(super) volume: Option<String>,
@@ -205,6 +206,7 @@ pub(super) struct SnapshotCreateBody {
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SnapshotRestoreBody {
     pub(super) name: String,
     /// Container mount path; required when several volumes share the name.

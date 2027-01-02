@@ -559,6 +559,7 @@ impl MoveRecord {
 
 /// What `relish move` sends to `POST /v1/moves`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MoveCommand {
     /// The app.
     pub app: String,
@@ -577,6 +578,7 @@ pub struct MoveCommand {
 /// What `relish snapshot restore --from` sends to `POST /v1/moves/restore`
 /// (#2115).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RestoreCommand {
     /// The app.
     pub app: String,
@@ -598,6 +600,7 @@ pub struct RestoreCommand {
 
 /// One volume's archive in a [`RestoreCommand`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RestoreChoice {
     /// The volume's mount path.
     pub volume: String,

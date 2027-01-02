@@ -932,6 +932,7 @@ pub fn candidates(state: &DesiredState, automatic_only: bool) -> Vec<FailoverCha
 
 /// What `relish volumes failover` sends to `POST /v1/volumes/failover`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FailoverCommand {
     /// The app.
     pub app: String,

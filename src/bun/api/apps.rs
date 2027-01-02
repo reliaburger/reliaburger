@@ -810,6 +810,7 @@ pub(super) async fn stop_local(state: &ApiState, app: String, namespace: String)
 
 /// Request body for the exec endpoint.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ExecRequest {
     pub(super) command: Vec<String>,
     /// The instance to run in; any running one of the app's on this node
