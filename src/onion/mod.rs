@@ -10,6 +10,7 @@
 /// kernel for zero-latency, zero-copy connection steering.
 pub mod catalog;
 pub mod dns;
+pub mod identity;
 /// Who owns each eBPF pin directory, and `bun cleanup --orphans` (#3033).
 pub mod kernel_owners;
 pub mod lease;
