@@ -7297,7 +7297,11 @@ async fn source_only_adoption_preserves_namespace_without_an_egress_allowlist() 
     assert!(!allowlist);
 }
 
-type InitPolicyStart = (String, Option<u32>, bool);
+type InitPolicyStart = (
+    String,
+    Option<reliaburger::onion::identity::KernelIdentity>,
+    bool,
+);
 
 /// Supplies an offline BusyBox rootfs while retaining the real owned OCI path.
 #[derive(Clone)]
