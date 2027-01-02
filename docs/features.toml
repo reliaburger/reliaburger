@@ -810,7 +810,7 @@ title = "Observability: metrics, logs and alerts"
 name = "Metrics"
 status = "ready"
 since = "0.1.0"
-summary = "Each node scrapes the apps that ask for it with `metrics = {}`, and `relish metrics`, `relish top`, the TUI and the dashboard read them. An imported Kubernetes manifest gets `metrics` from its `prometheus.io` annotations. From 0.3.4 `/v1/metrics/cluster` names a live node whose rollups stopped arriving as `NodeSilent`."
+summary = "Each node scrapes the apps that ask for it with `metrics = {}`, and `relish metrics`, `relish top`, the TUI and the dashboard read them. An imported Kubernetes manifest gets `metrics` from its `prometheus.io` annotations. From 0.3.4 `/v1/metrics/cluster` names a live node whose rollups stopped arriving as `NodeSilent`. From 0.4.4 the ingress counts every app's requests, errors and latency, so an app needs no metrics of its own for those, and `relish metrics` adds them up across the nodes that serve ingress."
 restrictions = "No PromQL: read metrics through `relish metrics`, the dashboards and the API."
 issues = []
 docs = ["docs/manual/04_observability.md#metrics"]
