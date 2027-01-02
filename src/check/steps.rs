@@ -316,18 +316,20 @@ fn fault_starting(check: &CheckRecord, seen: &Seen) -> Step {
         }
     };
 
-    // It ends here, and a fault that did start goes first. A check ends even
-    // if a node never lets go of it, or leaders keep coming and going.
-    if waited > 2 * JUDGED_WITHIN_MS {
+    // It ends here, and a fault that did start goes first. This is when the
+    // last one ordered before this leader came would have run out. A leader
+    // that restarted may take an old phase for a young one and still order it,
+    // so the phase's own age doesn't settle that.
+    let expired = waited.min(seen.leading_for_ms)
+        >= ANSWERED_WITHIN_MS + fault.window_ms + FAULT_EXPIRES_AFTER_MS;
+    // A check ends even if a node never lets go.
+    if expired && waited > 2 * JUDGED_WITHIN_MS {
         return Ending::doubt(doubt, Stage::Fault);
     }
     if seen.fault_active() {
         return Step::ClearFault;
     }
-    // A node that doesn't answer may have it. By now it can't be sent
-    // another order, so this is when the last one would have run out.
-    let expired = waited.min(seen.leading_for_ms)
-        >= ANSWERED_WITHIN_MS + fault.window_ms + FAULT_EXPIRES_AFTER_MS;
+    // A node that doesn't answer may have it.
     if !not_heard.is_empty() && !expired {
         return Step::Wait;
     }
@@ -1100,6 +1102,32 @@ mod tests {
         }
     }
 
+    /// The leader before it had restarted, took the phase for a young one and
+    /// ordered the fault.
+    #[test]
+    fn a_leader_that_finds_an_old_check_still_clears_its_fault_first() {
+        let check = check(Phase::FaultStarting);
+        let active = NodeFault::Active {
+            started_ago_ms: 20_000,
+        };
+        let old = 2 * JUDGED_WITHIN_MS + 1;
+        let led_for = |leading_for_ms| Seen {
+            leading_for_ms,
+            ages: Ages::known(old + 400_000, old),
+            ..on_nodes(START + old + 400_000, &[active])
+        };
+        assert_eq!(
+            next_step(&check, ALLOWED, &led_for(15_000)),
+            Step::ClearFault
+        );
+        // A node that never lets go doesn't hold the check for ever.
+        let expired = ANSWERED_WITHIN_MS + FAULT + FAULT_EXPIRES_AFTER_MS;
+        assert_eq!(
+            doubt_of(&next_step(&check, ALLOWED, &led_for(expired))),
+            Some(&Doubt::JudgedTooLate)
+        );
+    }
+
     /// It knows that the app has been calm since it started, and no more.
     #[test]
     fn a_leader_that_restarted_waits_for_a_whole_window_of_its_own() {
@@ -1866,11 +1894,13 @@ mod tests {
                             }
                         }
                         Step::Read(ending) => {
+                            // Nobody takes a deposed leader's answer, so
+                            // where it looks doesn't matter.
                             let lie = windows_ago(&record, &seen);
-                            if let Some(before) = lie.before {
+                            if let (Some(before), false) = (lie.before, stale) {
                                 prop_assert!(now - before.until_ms <= START + 1_000);
                             }
-                            if let (Some(calm), Ending::Judge) = (lie.calm, &ending) {
+                            if let (Some(calm), Ending::Judge, false) = (lie.calm, &ending, stale) {
                                 prop_assert_eq!(calm.from_ms - calm.until_ms, WINDOW);
                                 prop_assert!(now - calm.from_ms >= calm_since.unwrap());
                                 for node in &nodes {
