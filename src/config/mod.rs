@@ -164,6 +164,30 @@ mod tests {
         );
     }
 
+    /// Nothing runs a check yet, so a manifest that asks for one is refused:
+    /// accepted, it would look like a change that had been checked. This goes
+    /// when the leader's loop runs checks.
+    #[test]
+    fn parse_config_refuses_a_check_until_something_runs_it() {
+        let error = Config::parse(
+            r#"
+            [app.web]
+            image = "web:v8"
+
+            [check.web]
+            app = "web"
+            restarts = 0
+            for = "5m"
+        "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("unknown field `check`") && error.contains("line 5"),
+            "error should name the table and its line, got: {error}"
+        );
+    }
+
     /// With two mistakes in a file, the error names the one nearer the top,
     /// the way a compiler reads. toml 0.9 stopped visiting keys in document
     /// order unless the `preserve_order` feature is on, so without it this

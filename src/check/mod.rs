@@ -3,5 +3,7 @@
 //! [`judge`] holds the verdict itself, a pure function from what was
 //! measured to an answer. Everything that waits, reads or writes lives
 //! elsewhere, so each rule of the verdict can be tested without a cluster.
+//! [`spec`] reads the check itself and refuses one that couldn't be judged.
 
 pub mod judge;
+pub mod spec;

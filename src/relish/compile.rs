@@ -905,6 +905,31 @@ size = "${size}"
             .collect()
     }
 
+    /// A Git sync and an apply of a directory both come through here. Until
+    /// something runs checks, one in any file stops the whole tree, so its
+    /// app can't roll out unchecked.
+    #[test]
+    fn a_check_in_any_file_refuses_the_tree_and_names_the_file() {
+        for duplicates in [DuplicatePolicy::Warn, DuplicatePolicy::Refuse] {
+            let error = compile_sources(
+                &sources(&[
+                    ("web.toml", "[app.web]\nimage = 'web:v8'\n"),
+                    (
+                        "checks.toml",
+                        "[check.web]\napp = 'web'\nrestarts = 0\nfor = '5m'\n",
+                    ),
+                ]),
+                duplicates,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("checks.toml") && error.contains("unknown field `check`"),
+                "{error}"
+            );
+        }
+    }
+
     /// #1124: a template in one file serves a `use` in another, and the
     /// expanded app is an ordinary app of the `use`'s directory: it takes
     /// that namespace and that directory's defaults.
