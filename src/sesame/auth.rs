@@ -162,6 +162,10 @@ pub struct AuthState {
     /// when a token isn't in its list (#2822). `None` refuses an unknown
     /// token with a 401, as a node with no council does.
     pub council: Option<Arc<crate::council::CouncilNode>>,
+    /// Whether the cluster runs without node certificates. There a node
+    /// without a council seat never gets the leader's view, so it never
+    /// learns the cluster's tokens (#3490).
+    pub plaintext_cluster: bool,
 }
 
 impl AuthState {
@@ -180,6 +184,7 @@ impl AuthState {
             jwt_verifier: None,
             last_used: new_token_last_used(),
             council: None,
+            plaintext_cluster: false,
         }
     }
 
@@ -188,6 +193,12 @@ impl AuthState {
     /// with a 503 instead of calling a token it can't check invalid.
     pub fn with_council(mut self, council: Arc<crate::council::CouncilNode>) -> Self {
         self.council = Some(council);
+        self
+    }
+
+    /// Say whether the cluster runs without node certificates.
+    pub fn on_plaintext_cluster(mut self, plaintext: bool) -> Self {
+        self.plaintext_cluster = plaintext;
         self
     }
 
@@ -307,6 +318,17 @@ impl TokenRefusal {
 /// The audit record keeps it ([`CouncilSilence`]).
 pub const OUT_OF_TOUCH_MESSAGE: &str = "can't verify credentials while partitioned from the council: \
      this node can't tell whether the token was created since it lost touch; ask another node";
+
+/// What a node answers, with a 503, while it doesn't know whether the
+/// cluster has tokens: it has just joined or restarted (#3490).
+pub const NO_TOKENS_YET_MESSAGE: &str = "this node doesn't have the cluster's tokens yet, \
+     so it can't check who you are; try again shortly, or ask another node";
+
+/// What a node without a council seat answers, with a 503, on a plaintext
+/// cluster, where it never learns the cluster's tokens (#3490).
+pub const NO_SEAT_NO_TOKENS_MESSAGE: &str = "this node can't check who you are: on a plaintext \
+     cluster only council nodes have the cluster's tokens, and this node has no council seat; \
+     ask a council node with --endpoint";
 
 /// How long the node had been out of touch when it refused a token it
 /// couldn't check. The auth middleware puts it on the 503 beside
@@ -719,8 +741,10 @@ pub(crate) fn tokens_equal(a: &str, b: &str) -> bool {
 
 /// Axum middleware that enforces Bearer token authentication.
 ///
-/// Bypasses when no user tokens are configured (the bootstrap window: a fresh
-/// cluster is open until the operator creates the first token). The internal
+/// Bypasses when the cluster has no user tokens (the bootstrap window: a fresh
+/// cluster is open until the operator creates the first token). A cluster node
+/// that doesn't know whether it has any refuses with a 503 instead (#3490).
+/// The internal
 /// service token, if present, is accepted as the system principal and does not
 /// count towards that check. Route-level exemptions (health, UI, JWKS) are
 /// handled by the router, not here.
@@ -764,6 +788,9 @@ pub async fn auth_middleware(
 
     // No user tokens configured yet: allow all (pre-init / single-node mode).
     if tokens.is_empty() {
+        if let Some(refusal) = refuse_without_tokens(&state).await {
+            return refusal;
+        }
         return next.run(request).await;
     }
 
@@ -846,6 +873,31 @@ pub async fn auth_middleware(
         return axum::response::Redirect::to("/ui/login").into_response();
     }
     (StatusCode::UNAUTHORIZED, "missing authorization header").into_response()
+}
+
+/// The refusal of a node whose token list is empty but which can't tell
+/// that the cluster has no tokens (#3490); `None` when the API is open.
+///
+/// A node outside a cluster has no council to ask, and a development cluster
+/// without a master key has no service token: both stay open until their
+/// first token. The council is asked, not only this node's list, because the
+/// list follows the council's state a moment later.
+async fn refuse_without_tokens(state: &AuthState) -> Option<Response> {
+    let council = state.council.as_ref()?;
+    if state.service_token.is_none() || council.knows_no_token_exists().await {
+        return None;
+    }
+    let message = if state.plaintext_cluster && !council.has_council_seat() {
+        NO_SEAT_NO_TOKENS_MESSAGE
+    } else {
+        NO_TOKENS_YET_MESSAGE
+    };
+    let mut response = (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
+    // The audit layer records and rate-limits it like a 401.
+    response
+        .extensions_mut()
+        .insert(RefusalReason::Unverifiable);
+    Some(response)
 }
 
 /// The answer to a bearer [`check_token`] refused.
@@ -1009,8 +1061,9 @@ pub enum RefusalReason {
     Forbidden,
     /// A scoped token reached outside its apps or namespaces (403).
     Scope,
-    /// A token this node doesn't hold, refused while the node is out of
-    /// touch with the council and can't tell whether it's new (503, #2822).
+    /// A caller this node can't check (503): it's out of touch with the
+    /// council and can't tell whether a token it doesn't hold is new
+    /// (#2822), or it doesn't have the cluster's tokens yet (#3490).
     Unverifiable,
 }
 
@@ -1581,6 +1634,154 @@ mod tests {
     #[tokio::test]
     async fn middleware_bypasses_when_no_user_tokens() {
         let state = AuthState::new(new_token_store(), Some("rbrg_service".to_string()));
+        assert_eq!(status_of(guarded_router(state), None).await, StatusCode::OK);
+    }
+
+    /// A cluster node that has applied nothing and heard from nobody, as one
+    /// that has just joined or restarted.
+    async fn council_node() -> Arc<crate::council::CouncilNode> {
+        use crate::council::log_store::MemLogStore;
+        use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+        use crate::council::state_machine::CouncilStateMachine;
+        use crate::council::types::CouncilConfig;
+
+        let router = InMemoryRaftRouter::new();
+        let node = crate::council::CouncilNode::new(
+            1,
+            CouncilConfig::default(),
+            InMemoryRaftNetworkFactory::new(1, router.clone()),
+            MemLogStore::new(),
+            CouncilStateMachine::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        router.register(1, &node).await;
+        Arc::new(node)
+    }
+
+    /// The only voter of a cluster whose security state was never seeded.
+    async fn unseeded_leader() -> Arc<crate::council::CouncilNode> {
+        let node = council_node().await;
+        node.initialize(std::collections::BTreeMap::from([(
+            1,
+            crate::council::types::CouncilNodeInfo {
+                addr: "127.0.0.1:9444".parse().unwrap(),
+                name: "node-1".into(),
+            },
+        )]))
+        .await
+        .unwrap();
+        crate::council::wait_until_leading(&node).await;
+        // The no-op that opens the term, and the membership, are applied.
+        node.write(crate::council::types::RaftRequest::Noop)
+            .await
+            .unwrap();
+        node
+    }
+
+    /// The leader's view of a seeded cluster with `tokens`.
+    fn leader_view(tokens: Vec<ApiToken>) -> crate::sesame::security_view::SecurityView {
+        let (key, _) = crate::sesame::secret::generate_age_keypair(
+            crate::sesame::types::AgeKeyScope::ClusterWide,
+            &[7; 32],
+            0,
+        )
+        .unwrap();
+        crate::sesame::security_view::SecurityView {
+            compatibility: crate::compatibility::CURRENT,
+            security: crate::sesame::types::SecurityState {
+                age_keypairs: vec![key],
+                api_tokens: tokens,
+                ..Default::default()
+            },
+            permissions: Default::default(),
+            acme: None,
+        }
+    }
+
+    fn user_token() -> ApiToken {
+        create_token("u", ApiRole::ReadOnly, TokenScope::default(), None)
+            .unwrap()
+            .token
+    }
+
+    /// A node of a cluster with a master key, whose token list is empty.
+    fn without_tokens(council: Arc<crate::council::CouncilNode>) -> AuthState {
+        AuthState::new(new_token_store(), Some("rbrg_service".to_string())).with_council(council)
+    }
+
+    async fn refusal_text(state: AuthState) -> String {
+        let response = respond(guarded_router(state), &[]).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(RefusalReason::is_refusal(&response), "it isn't audited");
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    /// #3490: an empty list on a node that hasn't heard from the council
+    /// says nothing about the cluster.
+    #[tokio::test]
+    async fn a_node_that_does_not_know_the_tokens_yet_refuses_everybody_but_the_cluster() {
+        let state = without_tokens(council_node().await);
+        assert_eq!(refusal_text(state.clone()).await, NO_TOKENS_YET_MESSAGE);
+        let as_cluster = status_of(guarded_router(state), Some("Bearer rbrg_service")).await;
+        assert_eq!(as_cluster, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_plaintext_node_without_a_seat_says_that_it_never_gets_the_tokens() {
+        let state = without_tokens(council_node().await).on_plaintext_cluster(true);
+        assert_eq!(refusal_text(state).await, NO_SEAT_NO_TOKENS_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn a_node_whose_leader_has_no_tokens_stays_open() {
+        let council = council_node().await;
+        council
+            .adopt_leader_security_view(leader_view(vec![]))
+            .await;
+        let status = status_of(guarded_router(without_tokens(council)), None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The list follows the council's state a moment later.
+    #[tokio::test]
+    async fn a_node_whose_list_lags_behind_the_leaders_view_refuses() {
+        let council = council_node().await;
+        council
+            .adopt_leader_security_view(leader_view(vec![user_token()]))
+            .await;
+        let text = refusal_text(without_tokens(council)).await;
+        assert_eq!(text, NO_TOKENS_YET_MESSAGE);
+    }
+
+    /// A cluster with a master key and no bootstrap file has no security
+    /// state until its first token. Its leader must let that one be made.
+    #[tokio::test]
+    async fn the_leader_of_an_unseeded_cluster_stays_open_until_the_first_token() {
+        let council = unseeded_leader().await;
+        assert!(!council.holds_security_state().await);
+        let state = without_tokens(Arc::clone(&council)).on_plaintext_cluster(true);
+        let open = status_of(guarded_router(state.clone()), None).await;
+        assert_eq!(open, StatusCode::OK);
+
+        council
+            .write(crate::council::types::RaftRequest::CreateApiToken(
+                user_token(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refusal_text(state).await, NO_TOKENS_YET_MESSAGE);
+    }
+
+    /// Without a master key there is no service token, so the cluster's own
+    /// calls arrive without one too: it stays open on purpose.
+    #[tokio::test]
+    async fn a_credential_free_development_cluster_stays_open() {
+        let state = AuthState::new(new_token_store(), None).with_council(council_node().await);
         assert_eq!(status_of(guarded_router(state), None).await, StatusCode::OK);
     }
 

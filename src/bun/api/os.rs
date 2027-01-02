@@ -460,7 +460,7 @@ pub(super) async fn appliance_settings(
     let Some(council) = &state.council else {
         return Ok(ApplianceSettings::default());
     };
-    if is_council_member(council) && council.holds_security_state().await {
+    if council.has_council_seat() && council.holds_security_state().await {
         return Ok(local_appliance_settings(council).await);
     }
     let leader = super::upgrade::leader_base_url(state, council, directory, &HeaderMap::new())
@@ -486,16 +486,6 @@ pub(super) async fn appliance_settings(
 
 /// Whether Raft's current membership names this node, as a voter or a
 /// learner: one whose replica the leader keeps up to date.
-fn is_council_member(council: &crate::council::CouncilNode) -> bool {
-    // One borrow, copied out in this statement (the #1273 rule).
-    let metrics = council.metrics().borrow().clone();
-    metrics
-        .membership_config
-        .membership()
-        .get_node(&metrics.id)
-        .is_some()
-}
-
 async fn local_appliance_settings(
     council: &crate::council::CouncilNode,
 ) -> crate::appliance::settings::ApplianceSettings {

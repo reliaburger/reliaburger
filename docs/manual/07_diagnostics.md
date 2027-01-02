@@ -1165,6 +1165,12 @@ and each cause has its own fix:
   not a token problem: that node is cut off from the council and doesn't
   know tokens created since. Look for the partition with
   `relish council status` and `relish fault list`, or ask another node.
+- A 503 "doesn't have the cluster's tokens yet" comes from a node that has
+  just joined or restarted. If it doesn't go away, the node can't reach the
+  leader.
+- A 503 "only council nodes have the cluster's tokens" comes from a node
+  without a council seat on a plaintext cluster. It doesn't go away. Ask a
+  council node, or set up the cluster with certificates.
 - "the relish context for … can't be used: its CA certificate … is gone"
   means `context.json` still points at a cluster whose directory was
   deleted. Remove `~/.reliaburger/context.json` if that cluster is gone,

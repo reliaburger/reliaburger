@@ -966,6 +966,57 @@ impl CouncilNode {
             .await
     }
 
+    /// Whether this node knows that the cluster has no API token yet, which
+    /// is what opens the API to callers without one (#3490).
+    ///
+    /// An empty token list alone doesn't tell: a node that has just joined
+    /// or restarted has one too. It knows when its own replica has applied
+    /// the entry that made it a voter, because every token made before that
+    /// came earlier in the log, or when it holds the leader's view. The
+    /// first can't ask for a seeded security state instead: a cluster set up
+    /// without a bootstrap file has none until its first token.
+    pub async fn knows_no_token_exists(&self) -> bool {
+        // Copied out of the borrow before the replica's lock is taken.
+        let id = self.raft.metrics().borrow().id;
+        let from_replica = self
+            .state_machine
+            .read_desired(|state| {
+                if !state.security_state.api_tokens.is_empty() {
+                    return Some(false);
+                }
+                state
+                    .last_membership
+                    .membership()
+                    .voter_ids()
+                    .any(|voter| voter == id)
+                    .then_some(true)
+            })
+            .await;
+        match from_replica {
+            Some(known) => known,
+            None => self
+                .leader_security_view
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|view| {
+                    view.security.is_initialised() && view.security.api_tokens.is_empty()
+                }),
+        }
+    }
+
+    /// Whether this node has a council seat, as a voter or a learner, in the
+    /// membership its Raft log holds.
+    pub fn has_council_seat(&self) -> bool {
+        // One borrow, copied out in this statement (the #1273 rule).
+        let metrics = self.metrics().borrow().clone();
+        metrics
+            .membership_config
+            .membership()
+            .get_node(&metrics.id)
+            .is_some()
+    }
+
     /// Keep the leader's view of the security state and permission blocks,
     /// for a node whose replica holds none (#1477, #2538). Ignored once the
     /// replica holds its own.

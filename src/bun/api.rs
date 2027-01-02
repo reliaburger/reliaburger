@@ -833,7 +833,9 @@ pub fn router_with_upgrade(
         auth_state = auth_state.with_jwt_verifier(verifier);
     }
     if let Some(council) = &state.council {
-        auth_state = auth_state.with_council(Arc::clone(council));
+        auth_state = auth_state
+            .with_council(Arc::clone(council))
+            .on_plaintext_cluster(state.cluster_http.scheme() == "http");
     }
 
     // Public routes need no token: liveness, static assets, the JWKS
