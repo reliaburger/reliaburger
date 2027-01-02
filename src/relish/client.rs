@@ -3919,7 +3919,7 @@ impl BunClient {
         &self,
         submission: &crate::pickle::signing::SignatureSubmission,
     ) -> Result<String, RelishError> {
-        let url = format!("{}/v1/identity/sign", self.base_url);
+        let url = format!("{}/v1/images/sign", self.base_url);
         let response = self
             .http()?
             .post(&url)
@@ -5155,6 +5155,36 @@ mod tests {
                 start_failure: None,
             }
         );
+    }
+
+    /// #3434: `relish sign` posts the signature to `/v1/images/sign`.
+    #[tokio::test]
+    async fn sign_image_posts_to_the_images_route() {
+        let app = axum::Router::new().route(
+            "/v1/images/sign",
+            axum::routing::post(
+                |axum::Json(body): axum::Json<crate::pickle::signing::SignatureSubmission>| async move {
+                    axum::Json(serde_json::json!({
+                        "message": format!("signature attached to {}", body.digest)
+                    }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            BunClient::new_with_token(&format!("http://{}", listener.local_addr().unwrap()), None);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let result = client
+            .sign_image(&crate::pickle::signing::SignatureSubmission {
+                digest: "sha256:abc".into(),
+                public_key: "key".into(),
+                signature: "sig".into(),
+            })
+            .await;
+        server.abort();
+        assert_eq!(result.unwrap(), "signature attached to sha256:abc");
     }
 
     /// #2128: a caller's exec timeout travels in the request, in whole

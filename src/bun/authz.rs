@@ -514,7 +514,7 @@ pub const ROUTE_MATRIX: &[Route] = &[
     route(Post, "/v1/gitops/webhook", Public),
     // Operator-only (Admin). The service principal is refused here (AUTH4),
     // so despite being a signing route it isn't a node-to-node one.
-    gated(Post, "/v1/identity/sign", Admin, Cluster(ADMIN)),
+    gated(Post, "/v1/images/sign", Admin, Cluster(ADMIN)),
     // Credential and trust management additionally requires an unscoped user.
     gated(Post, "/v1/token/create", Admin, Cluster(ADMIN)),
     // With `local=true` the system principal may also read it: that's the

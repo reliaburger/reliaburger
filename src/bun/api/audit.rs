@@ -242,7 +242,9 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
     // A standby copy hands a whole volume to another node (#2114): every
     // stream is recorded, once a volume per cut.
     audited(Get, "/v1/standby/stream", "standby.volume_sent", Operation),
-    audited(Post, "/v1/identity/sign", "identity.signed", Identity),
+    // The route was `/v1/identity/sign` until #3434. The action keeps its
+    // name: it is in the audit logs already written.
+    audited(Post, "/v1/images/sign", "identity.signed", Identity),
 ];
 
 /// Mutating routes whose handlers record their own audit events, with the

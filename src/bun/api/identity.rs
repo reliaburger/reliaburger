@@ -32,10 +32,11 @@ fn unix_now_secs() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// Attach an operator's detached image signature (from `relish sign`) to a
-/// manifest via Raft. The body is a [`crate::pickle::signing::SignatureSubmission`];
-/// the private key never reaches the cluster.
-pub(super) async fn identity_sign_handler(
+/// `POST /v1/images/sign` — attach an operator's detached image signature
+/// (from `relish sign`) to a manifest via Raft. The body is a
+/// [`crate::pickle::signing::SignatureSubmission`]; the private key never
+/// reaches the cluster.
+pub(super) async fn images_sign_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
     body: String,

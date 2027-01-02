@@ -1525,7 +1525,7 @@ when its attached signature verifies under one of two trust roots:
 - **Operator keys** (`trust_policy.keys`). Base64 uncompressed ECDSA P-256
   public keys in each node's config file. `relish sign IMAGE --key PATH`
   resolves IMAGE to its manifest digest, signs the digest locally, and sends
-  `{digest, public_key, signature}` to `POST /v1/identity/sign` (unscoped
+  `{digest, public_key, signature}` to `POST /v1/images/sign` (unscoped
   Admin). The agent checks only that the signature verifies under the key it
   carries, then writes `AttachSignature`; trust is decided at deploy time.
   `relish sign keygen --out PATH` makes a PKCS#8 PEM key (mode 0600, never
@@ -1533,7 +1533,7 @@ when its attached signature verifies under one of two trust roots:
   key from `openssl genpkey` works too.
 
 Why the operator holds the external key rather than the cluster: if the
-cluster held a signing key behind `/v1/identity/sign`, any Admin API token
+cluster held a signing key behind `/v1/images/sign`, any Admin API token
 could make any image trusted. With the key on the operator's machine and the
 public half in node config, making an image trusted takes the private key and
 write access to node config; a stolen API token can only attach signatures

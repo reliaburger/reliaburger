@@ -126,9 +126,9 @@ use faults::{
 pub use gitops::GitOpsLocalCheck;
 use gitops::{gitops_config_handler, gitops_status_handler, gitops_webhook_handler};
 use identity::{
-    identity_jwks_handler, identity_sign_handler, join_token_create_handler,
-    join_token_list_handler, join_token_revoke_handler, perimeter_admit_handler,
-    token_create_handler, token_list_handler, token_revoke_handler, token_rotate_handler,
+    identity_jwks_handler, images_sign_handler, join_token_create_handler, join_token_list_handler,
+    join_token_revoke_handler, perimeter_admit_handler, token_create_handler, token_list_handler,
+    token_revoke_handler, token_rotate_handler,
 };
 use internal::{
     endpoint_withdrawal_receipt_handler, node_decommission_handler, placements_handler,
@@ -1206,7 +1206,7 @@ pub fn router_with_upgrade(
             "/v1/build/{id}",
             get(super::build_runner::build_status_handler),
         )
-        .route("/v1/identity/sign", post(identity_sign_handler))
+        .route("/v1/images/sign", post(images_sign_handler))
         .route("/v1/token/create", post(token_create_handler))
         .route("/v1/token/list", get(token_list_handler))
         .route("/v1/token/revoke", post(token_revoke_handler))

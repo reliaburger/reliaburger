@@ -184,7 +184,7 @@ impl SigningKey {
 }
 
 /// A detached signature over one manifest digest, as `relish sign` sends it
-/// to `POST /v1/identity/sign`. It carries no private key material.
+/// to `POST /v1/images/sign`. It carries no private key material.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignatureSubmission {

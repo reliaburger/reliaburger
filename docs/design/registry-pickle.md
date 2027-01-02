@@ -981,7 +981,7 @@ than as OCI referrer artifacts):
     GET /v1/images and signs the digest locally:
     relish sign mycluster:5050/myapp:v1.4.2 --key ci-signing.pem
 
-[3] relish POSTs {digest, public_key, signature} to /v1/identity/sign
+[3] relish POSTs {digest, public_key, signature} to /v1/images/sign
     (unscoped Admin). The agent checks the signature verifies under that
     public key and writes AttachSignature; the state machine refuses a
     digest the catalogue doesn't hold. The private key never leaves the

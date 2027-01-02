@@ -656,7 +656,7 @@ async fn scoped_admin_cannot_mint_unscoped_credentials_or_use_global_management(
             ("POST", "/v1/secret/rotate", "{}"),
             (
                 "POST",
-                "/v1/identity/sign",
+                "/v1/images/sign",
                 r#"{"digest":"sha256:example","public_key":"","signature":""}"#,
             ),
         ] {

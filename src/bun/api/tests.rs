@@ -8897,6 +8897,75 @@ async fn legacy_batch_routes_are_gone() {
     shutdown.cancel();
 }
 
+/// #3434: the route that attaches an image signature is
+/// `POST /v1/images/sign`, since an image is what it signs. The old
+/// `/v1/identity/sign` is gone, with no alias. The audit action keeps its
+/// name: it is in every audit log already written.
+#[tokio::test]
+async fn image_signing_is_served_at_images_sign_and_the_old_path_is_gone() {
+    use crate::bun::authz::{Method, ROUTE_MATRIX};
+
+    // An agent that accepts every signature, so the answer shows the
+    // request reached the signing handler.
+    let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let agent = tokio::spawn(async move {
+        while let Some(command) = cmd_rx.recv().await {
+            if let AgentCommand::SignImage {
+                submission,
+                response,
+            } = command
+            {
+                let _ = response.send(Ok(format!("signature attached to {}", submission.digest)));
+            }
+        }
+    });
+    let app = router(
+        cmd_tx, None, None, None, None, None, None, None, None, None, None, None, 9117, None,
+    );
+    let post = |path: &'static str| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    axum::http::Request::post(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"digest":"sha256:abc","public_key":"key","signature":"sig"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+
+    let (status, body) = post("/v1/images/sign").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(answer["message"], "signature attached to sha256:abc");
+
+    let (status, body) = post("/v1/identity/sign").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let in_matrix = |path: &str| {
+        ROUTE_MATRIX
+            .iter()
+            .any(|route| route.method == Method::Post && route.path == path)
+    };
+    assert!(in_matrix("/v1/images/sign"));
+    assert!(!in_matrix("/v1/identity/sign"));
+
+    let audited = |path: &str| {
+        super::audit::audited_route(&axum::http::Method::POST, path).map(|route| route.action)
+    };
+    assert_eq!(audited("/v1/images/sign"), Some("identity.signed"));
+    assert_eq!(audited("/v1/identity/sign"), None);
+    agent.abort();
+}
+
 /// #3434: four routes nothing called are gone before 1.0 would have had to
 /// keep them. Each answers what a path that was never mounted answers, and
 /// has no row in the authorisation matrix. The routes beside them stay.
