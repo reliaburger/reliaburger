@@ -4893,17 +4893,6 @@ mod tests {
             .map_or(0.0, |sample| sample.value)
     }
 
-    /// A port that refuses every connection. The socket holds it without
-    /// listening, so no other test can take it.
-    fn closed_port() -> (u16, socket2::Socket) {
-        let socket =
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-        let any = SocketAddr::from(([127, 0, 0, 1], 0));
-        socket.bind(&any.into()).unwrap();
-        let port = socket.local_addr().unwrap().as_socket().unwrap().port();
-        (port, socket)
-    }
-
     async fn get(url: &str, host: &str) -> StatusCode {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -4920,7 +4909,7 @@ mod tests {
     #[tokio::test]
     async fn a_502_from_the_ingress_counts_against_the_app() {
         use super::super::app_metrics::{ERRORS_METRIC, REQUESTS_METRIC};
-        let (port, _held) = closed_port();
+        let port = crate::refused_address::refused_address().port();
         let (url, shutdown) = proxy_for_app("counts-502", port, false, plain_ingress()).await;
         assert_eq!(get(&url, "web.test").await, StatusCode::BAD_GATEWAY);
         // An unknown host is nobody's request.
@@ -4933,7 +4922,7 @@ mod tests {
     #[tokio::test]
     async fn a_redirect_to_https_is_left_out_of_the_apps_requests() {
         use super::super::app_metrics::{LEFT_OUT_METRIC, REQUESTS_METRIC};
-        let (port, _held) = closed_port();
+        let port = crate::refused_address::refused_address().port();
         let ingress = crate::config::app::IngressSpec {
             tls: Some("cluster".to_string()),
             ..plain_ingress()
