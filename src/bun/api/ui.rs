@@ -383,7 +383,16 @@ pub(super) async fn scraped_metric_names(
     let start = crate::mayo::types::Sample::now(0.0)
         .timestamp
         .saturating_sub(300);
-    let query = app_metric_rows(state, app, namespace, None, start, i64::MAX as u64, Some(1));
+    let query = super::metrics::AppMetricQuery {
+        app,
+        namespace,
+        name: None,
+        start,
+        end: i64::MAX as u64,
+        per_series: Some(1),
+    };
+    // The page charts what the app itself exports, so its own nodes will do.
+    let query = app_metric_rows(state, None, query, super::metrics::Reach::AppNodes);
     let Ok(Ok(result)) = tokio::time::timeout(std::time::Duration::from_secs(3), query).await
     else {
         return Vec::new();

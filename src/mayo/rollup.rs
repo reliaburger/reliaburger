@@ -113,6 +113,20 @@ pub enum QueryWarning {
     },
 }
 
+impl QueryWarning {
+    /// The node the warning is about, to rename it: the fan-out only knows a
+    /// node by its URL.
+    pub fn node_id_mut(&mut self) -> &mut String {
+        match self {
+            Self::NodeUnresponsive { node_id }
+            | Self::DataUnavailable { node_id, .. }
+            | Self::QueryRefused { node_id, .. }
+            | Self::Truncated { node_id, .. }
+            | Self::NodeSilent { node_id, .. } => node_id,
+        }
+    }
+}
+
 /// The newest rollup window one council member holds from one node, so a
 /// cluster query can tell a node that stopped reporting (#2536).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

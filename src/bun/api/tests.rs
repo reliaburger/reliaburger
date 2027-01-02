@@ -11954,6 +11954,142 @@ async fn app_metrics_default_to_the_recent_window() {
     shutdown.cancel();
 }
 
+/// A council node that stores no metrics itself, in a cluster of `runs-web`,
+/// `ingress` and `down`. The first holds `web`'s CPU, the second its ingress
+/// count, and nothing listens at the third. `placed` puts `web` on `runs-web`.
+async fn app_metrics_cluster(
+    tag: &str,
+    placed: bool,
+) -> (Router, Vec<CancellationToken>, Vec<tempfile::TempDir>) {
+    use crate::meat::NodeId;
+    use crate::wrapper::app_metrics::REQUESTS_METRIC;
+
+    let now = crate::mayo::types::Sample::now(0.0).timestamp;
+    let mut stops = Vec::new();
+    let mut dirs = Vec::new();
+    let mut members = Vec::new();
+    for (name, metric) in [
+        ("runs-web", "process_cpu_percent"),
+        ("ingress", REQUESTS_METRIC),
+    ] {
+        let (peer, stop, dir) =
+            test_setup_with_timed_metrics(&[(metric, "default/web", name, now - 10, 7.0)]).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        members.push((name, listener.local_addr().unwrap()));
+        let stopped = stop.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, peer)
+                .with_graceful_shutdown(async move { stopped.cancelled().await })
+                .await
+                .ok();
+        });
+        stops.push(stop);
+        dirs.push(dir);
+    }
+    members.push(("down", crate::refused_address::refused_address()));
+    let membership = members
+        .into_iter()
+        .map(|(name, address)| NodeMembershipInfo {
+            node_id: NodeId::new(name),
+            address,
+            api_advertised: true,
+            jobs: None,
+        })
+        .collect();
+
+    let council = seeded_council(tag).await;
+    if placed {
+        place(&council, "web", &["runs-web"]).await;
+    }
+    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+    let stop = CancellationToken::new();
+    let mut agent = BunAgent::new(
+        MockGrill::new(),
+        PortAllocator::new(30000, 31000),
+        cmd_rx,
+        stop.clone(),
+    );
+    tokio::spawn(async move {
+        agent.run().await;
+    });
+    stops.push(stop);
+    let app = router(
+        cmd_tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(council),
+        None,
+        None,
+        None,
+        Some(Arc::new(RwLock::new(membership))),
+        None,
+        9117,
+        None,
+    );
+    (app, stops, dirs)
+}
+
+/// Which nodes' rows came back (the samples' `instance` names the node), and
+/// which nodes the warnings name.
+async fn app_metrics_answer(app: &Router, name: &str) -> (Vec<String>, Vec<String>) {
+    let (status, body) = get(
+        app.clone(),
+        &format!("/v1/metrics/app/web/default?name={name}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut parsed: MetricsQueryResult = serde_json::from_slice(&body).unwrap();
+    let rows = parsed
+        .data
+        .iter()
+        .map(|row| {
+            ["runs-web", "ingress"]
+                .into_iter()
+                .find(|node| row.labels.contains(node))
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let warned = parsed
+        .warnings
+        .iter_mut()
+        .map(|warning| warning.node_id_mut().clone())
+        .collect();
+    (rows, warned)
+}
+
+/// Requests come in through nodes that don't run the app, so their counts
+/// are asked for everywhere, and a node that doesn't answer is named: the
+/// total without it is too small.
+#[tokio::test]
+async fn ingress_counts_come_from_every_node_and_name_the_one_missing() {
+    let (app, stops, _dirs) = app_metrics_cluster("metrics-reach", true).await;
+    let (rows, warned) =
+        app_metrics_answer(&app, crate::wrapper::app_metrics::REQUESTS_METRIC).await;
+    assert_eq!(rows, ["ingress"]);
+    assert_eq!(warned, ["down"]);
+
+    // Its CPU is only on its own node, so the dead one doesn't matter.
+    let (rows, warned) = app_metrics_answer(&app, "process_cpu_percent").await;
+    assert_eq!(rows, ["runs-web"]);
+    assert_eq!(warned, Vec::<String>::new());
+    stops.iter().for_each(CancellationToken::cancel);
+}
+
+/// A node outside the council may hold no placements. It used to answer with
+/// its own rows, as if the app ran nowhere else.
+#[tokio::test]
+async fn a_node_that_does_not_know_where_an_app_runs_asks_every_node() {
+    let (app, stops, _dirs) = app_metrics_cluster("metrics-unplaced", false).await;
+    let (rows, warned) = app_metrics_answer(&app, "process_cpu_percent").await;
+    assert_eq!(rows, ["runs-web"]);
+    assert_eq!(warned, ["down"]);
+    stops.iter().for_each(CancellationToken::cancel);
+}
+
 #[tokio::test]
 async fn app_metrics_per_series_returns_only_the_latest_samples() {
     let now = crate::mayo::types::Sample::now(0.0).timestamp;

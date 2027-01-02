@@ -2030,6 +2030,35 @@ TLS handshakes got the same "bound the resource" treatment from the other side. 
 
 The first test for this fell into the very trap the WebSocket tests avoid. It opened some silent sockets, waited past the deadline, and checked that it could write five bytes to a fresh connection. That write succeeds whatever the server does, because the kernel accepts the bytes into a socket buffer before the proxy has even looked at the connection. Delete the semaphore or the timeout and it stayed green ([#1057](https://github.com/reliaburger/reliaburger/issues/1057)). `stalled_tls_handshakes_are_bounded_and_reclaimed` now proves each half separately. Two silent sockets fill both slots, and a real `rustls` client is refused while they hold them; to rule out the deadline having already fired, the test checks that both silent sockets are still open at that moment. Then it waits for the server to close each silent socket, and finally the same client completes a full handshake and gets a `404` back from the empty routing table. Take the semaphore away and the first request succeeds. Take the timeout away and the silent sockets never close. Either way the test goes red, which is the only kind of test worth having here.
 
+### Whose request was it? (0.4.4)
+
+Those counters have a blind spot: they count for the node. "Eleven 502s on node 2" doesn't say which app is broken, and the handler counts a request before it knows where it's going. 0.4.4 lets a change say what "worked" means, error rate and latency included, so the ingress has to count per app.
+
+The counting itself is easy. What's hard is deciding what counts, because every shortcut flatters a broken app:
+
+- **A redirect to HTTPS isn't an answer from the app.** Neither is a 429 from our own rate limit. Both take microseconds, so a few thousand of them would bury the errors and pull the p99 down. We count them as *left out*.
+- **A client that gives up gets no answer at all.** Count only answers, and an app that hangs looks healthier the more people lose patience with it. We count those as *abandoned*.
+- **A 200 can still break half-way through its body.** The client saw a 200, so that's what we count, with *cut off* counted beside it.
+
+`AppTally` in `src/wrapper/app_metrics.rs` does this with the trick you've just seen. The handler owns a tally, names the app once the route is known, and ends it with the status:
+
+```rust
+pub fn answered(mut self, status: StatusCode) {
+    let Some(app) = self.app.take() else {
+        return;
+    };
+    // count it
+}
+```
+
+Look at `self`. It isn't `&self` or `&mut self`, so calling `answered` *moves* the tally into the method, and the caller can't use it again. Answering twice doesn't compile. `take()` empties the `Option` and hands us what was in it, so when `Drop` runs a moment later it finds nothing and does nothing. If hyper drops the handler first, because the client has gone, `Drop` finds the app still there and counts the request as abandoned. Nobody had to write a "client went away" branch, which is good, because there's no place in the code where one would go.
+
+Latency goes into a histogram: eighteen buckets from 5 ms to 10 s, and one for the rest. A histogram is cheap and adds up across nodes, which a list of percentiles doesn't. The price is precision. It can tell you that 99 of 100 requests took at most 300 ms, because 300 is one of the edges. It can't tell you about 280.
+
+Two details are there for whoever reads the counters later. Each app's counters carry the time this node began counting. Without it, a counter that restarts at zero and passes its old value within ten seconds looks as if it never stopped. And an app with a route but no requests reports zero, because "nobody called" and "nobody was counting" are different answers.
+
+At most 256 apps are counted on a node. The next one pushes out the app that's been idle longest, which starts again from zero if it comes back. `one_app_too_many_drops_the_longest_idle` gives the oldest app a fresh request first, so an implementation that drops whichever came first fails.
+
 ### Connections that never say goodbye (V02 soak fix)
 
 The handshake deadline covered connections that never *start*. Nobody had thought hard about connections that never *end*, until the V02 soak left a quickstart cluster running for a few hours. Bun's memory on one node went 240 MB, 396, 570, 734 within an hour. `ss -tanp` on the node told the story: 320 established TCP connections owned by Bun, 209 of them on the API port, 46 on the registry and 40 on ingress port 80, nearly all from `127.0.0.1:<something>`. The other nodes had about 25.

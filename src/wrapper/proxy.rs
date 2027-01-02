@@ -784,6 +784,8 @@ async fn proxy_handler(
     // future before it answers (#2044).
     let metrics = super::metrics::global_ingress_metrics();
     super::metrics::counted(metrics, async move {
+        // Counts the request against its app, once the route is known.
+        let mut tally = super::app_metrics::global_app_metrics().tally();
         // Hold a connection permit for the whole request. `try_acquire_owned`
         // returns immediately when full, so a flood gets 503 instead of
         // queueing. The permit is released on every return path; for a
@@ -791,7 +793,9 @@ async fn proxy_handler(
         let Ok(permit) = Arc::clone(&state.connection_limit).try_acquire_owned() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        do_proxy(&state, remote, listener, req, permit).await
+        let response = do_proxy(&state, remote, listener, req, permit, &mut tally).await;
+        tally.answered(response.status());
+        response
     })
     .await
 }
@@ -1324,6 +1328,7 @@ async fn do_proxy(
     listener: Listener,
     req: Request<Body>,
     permit: OwnedSemaphorePermit,
+    tally: &mut super::app_metrics::AppTally<'_>,
 ) -> Response {
     let over_tls = listener.over_tls;
     // Check for WebSocket upgrade before anything else
@@ -1385,6 +1390,7 @@ async fn do_proxy(
             Some(r) => r,
             None => return route_miss_response(table.miss()),
         };
+        tally.begin(&route.namespace, &route.app_name);
         let ws_capture = if is_ws {
             match capture_backends(state, route, 1, scope, true).await {
                 Some(capture) => Some(capture),
@@ -1408,6 +1414,7 @@ async fn do_proxy(
     // served in the clear (ING1). ACME is not implemented, so there is no
     // plaintext challenge-path exception in the v1 contract.
     if tls_required && !over_tls {
+        tally.leave_out();
         return redirect_to_https_port(&view.host, listener.https_port, req.uri());
     }
 
@@ -1420,6 +1427,7 @@ async fn do_proxy(
             .check(&route_key, remote.ip(), &config)
             .await;
         if let RateLimitResult::Denied { retry_after_secs } = result {
+            tally.leave_out();
             return Response::builder()
                 .status(StatusCode::TOO_MANY_REQUESTS)
                 .header("retry-after", retry_after_secs.to_string())
@@ -1595,6 +1603,8 @@ async fn do_proxy(
         content_length,
     };
 
+    tally.start_waiting();
+
     // Try the primary, then failover candidates — but only re-send on a *pure
     // connection failure*. A backend that answered (even with a 5xx) may have
     // side effects, so its request is never replayed against another instance;
@@ -1691,6 +1701,7 @@ async fn do_proxy(
                     permit,
                     drain_guard,
                     terminate,
+                    tally.app(),
                 );
                 return response
                     .body(Body::from_stream(stream))
@@ -1868,6 +1879,7 @@ fn guarded_body_stream<S>(
     permit: OwnedSemaphorePermit,
     drain_guard: Option<DrainGuard>,
     terminate: Vec<CancellationToken>,
+    app: Option<Arc<super::app_metrics::AppCounters>>,
 ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>>
 where
     S: futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin + Send + 'static,
@@ -1875,6 +1887,11 @@ where
     // A bounded pump can observe cancellation even when a slow client stops
     // polling its response body. Buffered bytes carry no backend reference.
     let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let cut_off = move || {
+        if let Some(app) = &app {
+            app.record_cut_off();
+        }
+    };
     let task = tokio::spawn(async move {
         use futures_util::StreamExt;
         let _guard = drain_guard;
@@ -1882,6 +1899,7 @@ where
             let chunk = tokio::select! {
                 biased;
                 _ = super::draining::wait_for_termination(&terminate) => {
+                    cut_off();
                     return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "ingress drain cancelled the upstream response"));
                 },
                 _ = tx.closed() => break,
@@ -1890,6 +1908,7 @@ where
             // A backend that sends nothing for the route's idle timeout is
             // cut off, and the client sees the stream fail (#1215).
             let Ok(chunk) = chunk else {
+                cut_off();
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "the upstream response went idle",
@@ -1898,9 +1917,13 @@ where
             let Some(chunk) = chunk else {
                 break;
             };
+            if chunk.is_err() {
+                cut_off();
+            }
             tokio::select! {
                 biased;
                 _ = super::draining::wait_for_termination(&terminate) => {
+                    cut_off();
                     return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "ingress drain cancelled the upstream response"));
                 },
                 result = tx.send(chunk) => if result.is_err() { break; },
@@ -4282,6 +4305,7 @@ mod tests {
             permit,
             Some(guard),
             tokens,
+            None,
         );
         tokio::time::timeout(Duration::from_secs(2), polled.notified())
             .await
@@ -4781,17 +4805,44 @@ mod tests {
         fresh: bool,
         idle_timeout: Option<&str>,
     ) -> (String, CancellationToken) {
+        let ingress = crate::config::app::IngressSpec {
+            idle_timeout: idle_timeout.map(str::to_string),
+            ..plain_ingress()
+        };
+        proxy_for_app("web", port, fresh, ingress).await
+    }
+
+    /// `web.test` over plain HTTP, with every option at its default.
+    fn plain_ingress() -> crate::config::app::IngressSpec {
+        crate::config::app::IngressSpec {
+            host: "web.test".to_string(),
+            path: None,
+            tls: None,
+            websocket: None,
+            rate_limit_rps: None,
+            rate_limit_burst: None,
+            idle_timeout: None,
+            max_request_body: None,
+        }
+    }
+
+    /// Serve `default/<app>` at `ingress`, backed by a single backend on
+    /// `port`.
+    async fn proxy_for_app(
+        app: &str,
+        port: u16,
+        fresh: bool,
+        ingress_spec: crate::config::app::IngressSpec,
+    ) -> (String, CancellationToken) {
         use crate::onion::types::BackendInstance;
 
         let mut service_map = crate::onion::service_map::ServiceMap::new();
-        service_map
-            .register_app("web", "default", 80, None)
-            .unwrap();
+        service_map.register_app(app, "default", 80, None).unwrap();
         service_map
             .add_backend(
-                &crate::onion::service_id::ServiceId::new("default", "web"),
+                &crate::onion::service_id::ServiceId::new("default", app),
                 BackendInstance {
-                    instance_id: "default__web-0".to_string(),
+                    instance_id: format!("default__{app}-0"),
                     node_ip: std::net::Ipv4Addr::LOCALHOST,
                     host_port: port,
                     healthy: true,
@@ -4800,19 +4851,7 @@ mod tests {
             )
             .unwrap();
         let mut ingress = std::collections::HashMap::new();
-        ingress.insert(
-            ("default".to_string(), "web".to_string()),
-            crate::config::app::IngressSpec {
-                host: "web.test".to_string(),
-                path: None,
-                tls: None,
-                websocket: None,
-                rate_limit_rps: None,
-                rate_limit_burst: None,
-                idle_timeout: idle_timeout.map(str::to_string),
-                max_request_body: None,
-            },
-        );
+        ingress.insert(("default".to_string(), app.to_string()), ingress_spec);
         let mut table = RoutingTable::new();
         table.rebuild(&service_map, &ingress).unwrap();
         let shutdown = CancellationToken::new();
@@ -4836,6 +4875,130 @@ mod tests {
             bound.serve().await.ok();
         });
         (url, shutdown)
+    }
+
+    /// `default/<app>`'s counter `name`, from the process-wide metrics. Each
+    /// test that reads them has an app name of its own, since tests in one
+    /// process share them.
+    fn app_count(app: &str, name: &str) -> f64 {
+        let app = format!("default/{app}");
+        super::super::app_metrics::global_app_metrics()
+            .samples(
+                "n1",
+                &std::collections::BTreeSet::new(),
+                std::time::Instant::now(),
+            )
+            .iter()
+            .find(|sample| sample.key.name.as_str() == name && sample.key.labels["app"] == app)
+            .map_or(0.0, |sample| sample.value)
+    }
+
+    /// A port that refuses every connection. The socket holds it without
+    /// listening, so no other test can take it.
+    fn closed_port() -> (u16, socket2::Socket) {
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        socket.bind(&any.into()).unwrap();
+        let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+        (port, socket)
+    }
+
+    async fn get(url: &str, host: &str) -> StatusCode {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .get(url)
+            .header("Host", host)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn a_502_from_the_ingress_counts_against_the_app() {
+        use super::super::app_metrics::{ERRORS_METRIC, REQUESTS_METRIC};
+        let (port, _held) = closed_port();
+        let (url, shutdown) = proxy_for_app("counts-502", port, false, plain_ingress()).await;
+        assert_eq!(get(&url, "web.test").await, StatusCode::BAD_GATEWAY);
+        // An unknown host is nobody's request.
+        assert_eq!(get(&url, "other.test").await, StatusCode::NOT_FOUND);
+        assert_eq!(app_count("counts-502", REQUESTS_METRIC), 1.0);
+        assert_eq!(app_count("counts-502", ERRORS_METRIC), 1.0);
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_https_is_left_out_of_the_apps_requests() {
+        use super::super::app_metrics::{LEFT_OUT_METRIC, REQUESTS_METRIC};
+        let (port, _held) = closed_port();
+        let ingress = crate::config::app::IngressSpec {
+            tls: Some("cluster".to_string()),
+            ..plain_ingress()
+        };
+        let (url, shutdown) = proxy_for_app("counts-redirect", port, false, ingress).await;
+        assert_eq!(get(&url, "web.test").await, StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(app_count("counts-redirect", LEFT_OUT_METRIC), 1.0);
+        assert_eq!(app_count("counts-redirect", REQUESTS_METRIC), 0.0);
+        shutdown.cancel();
+    }
+
+    /// A client that stops waiting for a slow app is counted, and not as an
+    /// answer. The backend accepts the connection and never replies.
+    #[tokio::test]
+    async fn a_client_that_gives_up_on_a_slow_app_is_abandoned() {
+        use super::super::app_metrics::{ABANDONED_METRIC, REQUESTS_METRIC};
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let (url, shutdown) = proxy_for_app("counts-abandoned", port, false, plain_ingress()).await;
+        let request = tokio::spawn(async move { get(&url, "web.test").await });
+        // The request has reached the app, so the client is waiting for it.
+        let (_held, _) = backend.accept().await.unwrap();
+        request.abort();
+        // A hang guard: the proxy notices the closed connection or never does.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while app_count("counts-abandoned", ABANDONED_METRIC) < 1.0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the abandoned request was never counted");
+        assert_eq!(app_count("counts-abandoned", REQUESTS_METRIC), 0.0);
+        shutdown.cancel();
+    }
+
+    /// The client saw a 200, so the request counts as one; the broken body
+    /// is counted beside it.
+    #[tokio::test]
+    async fn a_response_that_breaks_after_its_head_is_cut_off() {
+        use super::super::app_metrics::{CUT_OFF_METRIC, ERRORS_METRIC, REQUESTS_METRIC};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = backend.accept().await.unwrap();
+            let mut head = [0u8; 4096];
+            let _ = socket.read(&mut head).await;
+            // Promises ten bytes and sends two.
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nok")
+                .await;
+        });
+        let (url, shutdown) = proxy_for_app("counts-cut-off", port, false, plain_ingress()).await;
+        let response = reqwest::Client::new()
+            .get(&url)
+            .header("Host", "web.test")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.bytes().await.is_err());
+        assert_eq!(app_count("counts-cut-off", REQUESTS_METRIC), 1.0);
+        assert_eq!(app_count("counts-cut-off", ERRORS_METRIC), 0.0);
+        assert_eq!(app_count("counts-cut-off", CUT_OFF_METRIC), 1.0);
+        shutdown.cancel();
     }
 
     /// #322: a backend that closes a pooled keep-alive connection just as the

@@ -44,10 +44,11 @@ const RESERVED_PREFIXES: [&str; 7] = [
 /// `process_cpu_seconds_total` keeps its name. `up` is the scraper's own.
 /// The CPU throttling counters and their derived percent are the node's too
 /// (#2847).
-const RESERVED_NAMES: [&str; 16] = [
+const RESERVED_NAMES: [&str; 17] = [
     "up",
     "process_cpu_percent",
     "process_memory_bytes",
+    super::collector::INSTANCE_RESTARTS_METRIC,
     super::collector::CPU_PERIODS_METRIC,
     super::collector::CPU_THROTTLED_PERIODS_METRIC,
     super::collector::CPU_THROTTLED_SECONDS_METRIC,
@@ -625,6 +626,8 @@ instance{instance=\"self-reported\"} 1
                 "job_cpu_percent",
                 "job_memory_bytes",
                 "up",
+                crate::wrapper::app_metrics::REQUESTS_METRIC,
+                super::super::collector::INSTANCE_RESTARTS_METRIC,
                 super::super::collector::CPU_PERIODS_METRIC,
                 super::super::collector::CPU_THROTTLED_PERIODS_METRIC,
                 super::super::collector::CPU_THROTTLED_SECONDS_METRIC,

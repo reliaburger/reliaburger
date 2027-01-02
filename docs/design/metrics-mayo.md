@@ -36,7 +36,7 @@ A note on this document: the storage engine is **Parquet + DataFusion SQL**, not
 | **Relish** (CLI) | `relish` queries the per-app metrics endpoint over HTTP. |
 | **Mustard** (gossip) | Provides cluster membership and node identity, used (with Raft metrics) to find the leader a node reports rollups to. |
 | **Meat** (scheduler) | Provides the app-to-node placement map. The `/v1/metrics/app` endpoint uses it to fan single-app queries out to the nodes running the app and sum the results. |
-| **Wrapper** (ingress proxy) | **Implemented.** The proxy maintains a process-global `IngressMetrics` counter (total, per-status-class, in-flight); Bun's collection loop folds `global_ingress_metrics().snapshot()` into the time series as `ingress_requests_total`, `ingress_responses_Nxx`, and `ingress_requests_in_flight`. Per-route duration histograms remain future work. |
+| **Wrapper** (ingress proxy) | **Implemented.** The proxy maintains a process-global `IngressMetrics` counter (total, per-status-class, in-flight); Bun's collection loop folds `global_ingress_metrics().snapshot()` into the time series as `ingress_requests_total`, `ingress_responses_Nxx`, and `ingress_requests_in_flight`. It also counts requests, errors and latency per app (§5.1). Per-route series aren't collected. |
 
 ### External Interfaces
 
@@ -323,7 +323,23 @@ An executor's cgroup holds its helper as well as its task groups, so the sample 
 
 **GPU metrics: none.** There is no `nvidia-smi` collection; no `*_gpu_*` metric is emitted.
 
-**Ingress metrics: implemented (counters), planned (durations).** The Wrapper proxy maintains a process-global `IngressMetrics` and Bun's collection loop emits `ingress_requests_total`, `ingress_responses_1xx`..`5xx`, and `ingress_requests_in_flight`. Per-route breakdowns and `ingress_request_duration_seconds` histograms remain **planned -- not yet implemented**.
+**Ingress metrics: implemented.** The Wrapper proxy maintains a process-global `IngressMetrics` and Bun's collection loop emits `ingress_requests_total`, `ingress_responses_1xx`..`5xx`, and `ingress_requests_in_flight`.
+
+Each ingress node also counts per app (`src/wrapper/app_metrics.rs`), labelled `app` (`namespace/app`), `namespace` and `node`:
+
+| Metric | Meaning |
+|---|---|
+| `ingress_app_requests_total` | Requests that got an answer, from the app or from the ingress in its place |
+| `ingress_app_errors_total` | The 5xx answers among them |
+| `ingress_app_abandoned_total` | Requests whose client left while the app was working |
+| `ingress_app_left_out_total` | Redirects to HTTPS and the ingress's own rate limit, not in the requests |
+| `ingress_app_cut_off_total` | Responses that failed after their head was sent |
+| `ingress_app_request_duration_seconds_bucket{le}`, `_sum`, `_count` | Time from sending the request to the app until its response head, 5 ms to 10 s plus `+Inf` |
+| `ingress_app_counting_since_ms` | When this node began counting the app, in Unix milliseconds |
+
+A node counts at most 256 apps; the next one replaces the app that's been idle longest. An app is exported while it has a route on the node, or for 15 minutes after its last request. WebSocket upgrades count as requests and aren't timed. An app query for these asks every node, since the one that served a request needn't run the app, and names each node that doesn't answer in `warnings`. A query for anything else asks only the nodes that run the app, or every node when the one asked doesn't know where that is.
+
+**Restarts: implemented.** `app_instance_restarts_total`, labelled `app`, `namespace`, `instance` and `node`, is each instance's restart count, the one `relish apps` shows.
 
 **Log store drops: implemented.** Bun's collection loop emits `ketchup_log_lines_dropped_total`, the log lines the node's log store dropped since Bun started because its buffer was full (#2057). It's zero unless the store fell behind.
 
