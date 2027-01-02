@@ -64,7 +64,8 @@ impl KernelIdentity {
         Self::of(Kind::Service, &[&vip.0.to_string()])
     }
 
-    /// As the kernel's words.
+    /// As the kernel's words, in this machine's byte order. They never leave
+    /// the node: files and set names hold the bytes in hex.
     pub fn words(self) -> [u64; IDENTITY_BYTES / 8] {
         let word = |at: usize| {
             let mut bytes = [0; 8];
@@ -102,7 +103,7 @@ impl From<KernelIdentity> for String {
 
 /// The text isn't an identity.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("not a firewall identity of {} hex digits: {text:?}", IDENTITY_BYTES * 2)]
+#[error("not a firewall identity of {} lower-case hex digits: {text:?}", IDENTITY_BYTES * 2)]
 pub struct InvalidIdentity {
     text: String,
 }
@@ -113,8 +114,9 @@ impl TryFrom<String> for KernelIdentity {
     fn try_from(text: String) -> Result<Self, Self::Error> {
         let mut bytes = [0; IDENTITY_BYTES];
         match hex::decode_to_slice(&text, &mut bytes) {
-            Ok(()) => Ok(Self(bytes)),
-            Err(_) => Err(InvalidIdentity { text }),
+            // One identity has one spelling.
+            Ok(()) if Self(bytes).to_string() == text => Ok(Self(bytes)),
+            _ => Err(InvalidIdentity { text }),
         }
     }
 }
@@ -178,17 +180,18 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_identity_reads_back_and_an_old_number_doesnt() {
+    fn a_stored_identity_reads_back_in_its_one_spelling_and_an_old_number_doesnt() {
         let identity = KernelIdentity::of_namespace("shop");
         let json = serde_json::to_string(&identity).unwrap();
         assert_eq!(
             serde_json::from_str::<KernelIdentity>(&json).unwrap(),
             identity
         );
-        for old in ["267642263", "\"0ff3e597\"", "\"\"", "null"] {
+        let upper_case = json.to_uppercase();
+        for other in ["267642263", "\"0ff3e597\"", "\"\"", "null", &upper_case] {
             assert!(
-                serde_json::from_str::<KernelIdentity>(old).is_err(),
-                "{old}"
+                serde_json::from_str::<KernelIdentity>(other).is_err(),
+                "{other}"
             );
         }
     }
