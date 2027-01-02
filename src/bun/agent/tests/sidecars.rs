@@ -1705,10 +1705,11 @@ fn web_with_a_checked_sidecar(health: &str) -> Config {
     .unwrap()
 }
 
-/// A local port nothing listens on: a TCP probe of it is refused.
+/// A local port nothing listens on: a TCP probe of it is refused. Not a port
+/// from a dropped `bind(0)` listener: a test running in parallel can be
+/// handed that one, answer the probe and pass the check (#3394).
 fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    crate::refused_address::refused_address().port()
 }
 
 fn exec_exit(exit_code: i32) -> crate::grill::ExecOutput {

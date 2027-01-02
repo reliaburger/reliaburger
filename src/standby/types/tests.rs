@@ -63,40 +63,82 @@ fn seeded() -> Standbys {
     standbys
 }
 
+/// Where the record says the app was started afresh, once its replica is
+/// placed on `home` at `epoch`.
+fn afresh(standbys: &Standbys, home: &str, epoch: u64) -> Option<NodeId> {
+    let mut standbys = standbys.clone();
+    standbys.note_placement(&db(), &node(home), epoch, &Default::default());
+    standbys.get(&db()).unwrap().new_volume_on.clone()
+}
+
 /// Review of #3288: a replica on another node at no later epoch runs on a
 /// new volume, so a node holding a whole copy keeps it, whatever the
-/// record's phase; a move's new epoch, the same home, or no whole copy
-/// anywhere isn't that.
+/// record's phase; the same home, or no whole copy anywhere, isn't that.
 #[test]
 fn a_replica_elsewhere_at_the_same_epoch_runs_on_a_new_volume() {
     let mut standbys = seeded();
-    let seeding = standbys.get(&db()).unwrap().clone();
-    assert!(!seeding.new_volume_elsewhere(&node("c"), 0));
+    assert_eq!(afresh(&standbys, "c", 0), None);
     standbys.apply(&cut(1, "b", 1, 10), &on("a", 0)).unwrap();
-    let current = standbys.get(&db()).unwrap().clone();
-    assert!(current.new_volume_elsewhere(&node("c"), 0));
-    assert!(current.new_volume_elsewhere(&node("b"), 0));
-    assert!(!current.new_volume_elsewhere(&node("c"), 1));
-    assert!(!current.new_volume_elsewhere(&node("a"), 0));
+    assert_eq!(afresh(&standbys, "c", 0), Some(node("c")));
+    assert_eq!(afresh(&standbys, "b", 0), Some(node("b")));
+    // At a later epoch whose move the council has forgotten: it can't tell,
+    // so it keeps the copy (#3473).
+    assert_eq!(afresh(&standbys, "c", 1), Some(node("c")));
+    assert_eq!(afresh(&standbys, "a", 0), None);
     // Re-seeding on c, or lost: b's whole cut still counts.
     standbys
         .apply(&assign("a", "c", 0, 20), &on("a", 0))
         .unwrap();
-    assert!(
-        standbys
-            .get(&db())
-            .unwrap()
-            .new_volume_elsewhere(&node("d"), 0)
-    );
+    assert_eq!(afresh(&standbys, "d", 0), Some(node("d")));
     standbys
         .apply(&lose("nothing ready", 30), &on("a", 0))
         .unwrap();
+    assert_eq!(afresh(&standbys, "d", 0), Some(node("d")));
+}
+
+/// #3453: once the app was started afresh, the record holds the old copy
+/// wherever the app goes next: no later placement, assignment or loss ends
+/// it, and no cut is recorded over it, back on the old home included. It
+/// goes with the record.
+#[test]
+fn a_fresh_start_is_remembered_until_the_record_goes() {
+    let mut standbys = seeded();
+    standbys.apply(&cut(1, "b", 1, 10), &on("a", 0)).unwrap();
+    for (home, epoch) in [("c", 0), ("d", 1), ("a", 2), ("a", 0)] {
+        standbys.note_placement(&db(), &node(home), epoch, &Default::default());
+        let record = standbys.get(&db()).unwrap();
+        assert_eq!(record.new_volume_on, Some(node("c")), "on {home}@{epoch}");
+        assert!(record.held_back());
+    }
+    let mut stored = serde_json::to_value(standbys.get(&db()).unwrap()).unwrap();
+    assert!(serde_json::from_value::<StandbyRecord>(stored.clone()).is_ok());
+    stored.as_object_mut().unwrap().remove("new_volume_on");
+    let missing = serde_json::from_value::<StandbyRecord>(stored).unwrap_err();
+    assert!(missing.to_string().contains("new_volume_on"), "{missing}");
+    let refused = standbys
+        .apply(&cut(1, "b", 2, 20), &on("a", 0))
+        .unwrap_err();
     assert!(
-        standbys
-            .get(&db())
-            .unwrap()
-            .new_volume_elsewhere(&node("d"), 0)
+        matches!(refused, StandbyRefusal::StartedAfresh { .. }),
+        "{refused}"
     );
+    let said = refused.to_string();
+    let out = said.find("copy the old volume's files out").expect(&said);
+    assert!(out < said.find("drop `[standby]`").expect(&said), "{said}");
+    standbys
+        .apply(&assign("a", "c", 0, 30), &on("a", 0))
+        .unwrap();
+    standbys
+        .apply(&lose("nothing ready", 40), &on("a", 0))
+        .unwrap();
+    let record = standbys.get(&db()).unwrap();
+    assert_eq!(record.new_volume_on, Some(node("c")));
+    assert_eq!(record.last_whole_cut.as_ref().unwrap().cut.name, "g-1");
+    assert!(standbys.forget(&db()));
+    standbys
+        .apply(&assign("c", "b", 0, 50), &on("c", 0))
+        .unwrap();
+    assert!(!standbys.get(&db()).unwrap().held_back());
 }
 
 /// Review of #3288: the newest whole cut and its node outlive a new
@@ -183,7 +225,7 @@ fn a_cut_of_a_volume_recreated_in_place_is_held_back() {
             at_unix_ms: 25
         })
     );
-    assert!(record.held_back(&node("a"), 0));
+    assert!(record.held_back());
     // Any later cut is held back, even one of the old identity.
     assert!(matches!(
         standbys.apply(&report(a_cut(3, 30, 0), 1), &on("a", 0)),
@@ -312,7 +354,7 @@ fn an_assignment_must_match_where_the_replica_is_placed_and_its_epoch() {
 }
 
 #[test]
-fn a_cut_makes_it_current_and_ages_into_stale_past_the_window() {
+fn a_cut_makes_it_current_and_ages_into_stale_before_it_is_too_old() {
     let mut standbys = seeded();
     assert_eq!(
         standbys.apply(&cut(1, "b", 1, 1_000), &on("a", 0)),
@@ -322,8 +364,10 @@ fn a_cut_makes_it_current_and_ages_into_stale_past_the_window() {
     assert_eq!(record.phase, StandbyPhase::Current);
     assert_eq!(record.last_cut.as_ref().unwrap().recorded_at_unix_ms, 1_005);
     assert_eq!(record.cut_age_ms(61_000), Some(60_000));
-    assert_eq!(record.state(301_000, 300_000), StandbyState::Current);
-    assert_eq!(record.state(301_001, 300_000), StandbyState::Stale);
+    // #3385: in a 5m window a copy is late at 2m 50s, before the 4m it's
+    // still good for.
+    assert_eq!(record.state(171_000, 300_000), StandbyState::Current);
+    assert_eq!(record.state(171_001, 300_000), StandbyState::Stale);
     let (holder, usable) = record.usable_cut().unwrap();
     assert_eq!(holder, &node("b"));
     assert_eq!(usable.sequence, 1);

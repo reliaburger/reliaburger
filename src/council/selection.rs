@@ -195,7 +195,12 @@ pub fn select_council_candidates(
     let council_zones: HashSet<&str> = current_council
         .iter()
         .filter_map(|id| members.iter().find(|m| &m.node_id == id))
-        .filter_map(|m| m.labels.get(&config.zone_label_key).map(|s| s.as_str()))
+        .filter_map(|m| {
+            m.labels
+                .heard()?
+                .get(&config.zone_label_key)
+                .map(|s| s.as_str())
+        })
         .collect();
 
     // Filter eligible candidates.
@@ -220,14 +225,16 @@ pub fn select_council_candidates(
 
     // Sort: zone novelty desc, age desc (oldest first_seen first), node_id asc.
     candidates.sort_by(|a, b| {
-        let a_novel = a
-            .labels
-            .get(&config.zone_label_key)
-            .is_some_and(|z| !council_zones.contains(z.as_str()));
-        let b_novel = b
-            .labels
-            .get(&config.zone_label_key)
-            .is_some_and(|z| !council_zones.contains(z.as_str()));
+        // A zone not heard yet isn't a new one.
+        let novel = |member: &MembershipSnapshot| {
+            member
+                .labels
+                .heard()
+                .and_then(|labels| labels.get(&config.zone_label_key))
+                .is_some_and(|zone| !council_zones.contains(zone.as_str()))
+        };
+        let a_novel = novel(a);
+        let b_novel = novel(b);
 
         b_novel
             .cmp(&a_novel)
@@ -831,7 +838,7 @@ mod tests {
             incarnation: 1,
             is_council: false,
             is_leader: false,
-            labels,
+            labels: labels.into(),
             first_seen: now - age,
             resources,
         });
@@ -1089,6 +1096,24 @@ mod tests {
         let result = select_council_candidates(&members, &[council_id], 3, &default_config(), now);
         // Novel zone should be first.
         assert_eq!(result[0], novel_zone);
+    }
+
+    #[test]
+    fn an_unheard_zone_is_not_a_zone_of_its_own() {
+        // The newer node hasn't said its zone (#3454), so only age counts.
+        let now = Instant::now();
+        let mut members: Vec<MembershipSnapshot> = Vec::new();
+        let mut add = |name: &str, port, age, zone| {
+            let (age, resources) = (Duration::from_secs(age), Some(healthy_resources()));
+            add_node(&mut members, name, port, now, age, zone, resources)
+        };
+        let council = add("council-1", 1, 3600, Some("zone-a"));
+        add("unheard", 2, 700, None);
+        let old = add("old", 3, 1200, Some("zone-a"));
+        members[1].labels = crate::meat::NodeLabels::Unheard;
+
+        let chosen = select_council_candidates(&members, &[council], 3, &default_config(), now);
+        assert_eq!(chosen[0], old);
     }
 
     #[test]

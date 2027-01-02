@@ -171,6 +171,13 @@ pub(super) async fn fault_inject_handler(
         let Some(auth) = auth.as_deref() else {
             return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
         };
+        // A node fault acts on every tenant the node runs, so a token
+        // scoped to some apps or namespaces is refused. Checked here, after
+        // the console's and an agent grant's elevation above, which leave
+        // their scope as it was.
+        if let Err(response) = crate::sesame::auth::require_unscoped(Some(auth)) {
+            return response;
+        }
         // A node fault targets no app, so under a `[permission]` block only
         // a cluster-wide `fault` grant covers it (D5).
         if let Err(response) =
@@ -1529,12 +1536,17 @@ pub(super) async fn fault_clear_handler(
     Query(query): Query<FaultClearQuery>,
 ) -> Response {
     let mut auth = auth;
+    // An agent token with the fault grant. `?node=` is not what it may or
+    // may not clear: that only routes the request.
+    let mut granted_agent = false;
     if let Some(axum::Extension(context)) = auth.as_mut()
         && let Some(token) = super::agent_faults::granted_agent_token(&state, context).await
     {
-        match super::agent_faults::admit_agent_clear(&state, context, &token, query.node.is_some())
-        {
-            Ok(admitted) => *context = admitted,
+        match super::agent_faults::admit_agent_clear(&state, context, &token) {
+            Ok(admitted) => {
+                *context = admitted;
+                granted_agent = true;
+            }
             Err(response) => return response,
         }
     }
@@ -1602,6 +1614,16 @@ pub(super) async fn fault_clear_handler(
         } else {
             false
         };
+    // This node holds the fault, or nobody does. An agent is refused a node
+    // fault by what the fault is, and the agent loop gets no node grant
+    // from it either, in case the fault changes between the two looks.
+    if granted_agent
+        && let Err(response) = super::agent_faults::refuse_agent_node_fault_clear(&state, id).await
+    {
+        return response;
+    }
+    let allow_node_fault = allow_node_fault && !granted_agent;
+    let allow_node_pressure = allow_node_pressure && !granted_agent;
     if let Err(response) = authorize_on_fault(
         &state,
         auth.as_deref(),
@@ -1931,7 +1953,7 @@ pub(super) async fn fault_clear_all_handler(
     if let Some(axum::Extension(context)) = auth.as_mut()
         && let Some(token) = super::agent_faults::granted_agent_token(&state, context).await
     {
-        match super::agent_faults::admit_agent_clear(&state, context, &token, false) {
+        match super::agent_faults::admit_agent_clear(&state, context, &token) {
             Ok(admitted) => *context = admitted,
             Err(response) => return response,
         }

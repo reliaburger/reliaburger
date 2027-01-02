@@ -940,11 +940,17 @@ that `relish local` accepts is its own shorthand for its VMs, not a cluster
 name). `cordon` writes the operator's cordon. `drain` cordons the
 node and moves what can move, surging each replica's replacement before it
 stops the old one; `--timeout` (default `30m`) sets when its status turns
-`timed_out`, `--force` stops what can't move and leaves its data, and
-`--no-wait` returns at once. Otherwise it prints a progress line whenever the
+`timed_out`, `--force` stops what can't move and leaves its data, and also
+stops a replica listed as waiting because no other node can take it, whose
+app then runs short until `uncordon` (#3227); `--no-wait` returns at once. Otherwise it prints a progress line whenever the
 status changes and stops when the node is drained (exit 0), times out, or has
-only blocked work left (both exit 1, the node still cordoned). `drain status`
-lists the replicas moving, blocked (with why), stopped by `--force`, the
+only blocked work left, or on a forced drain only waiting replicas (all exit
+1, the node still cordoned). `--force` stops the replicas that wait when it
+runs, and the scheduler lists one as waiting a pass or two after the drain
+starts, so a first forced drain leaves it and the next step says to run
+`--force` again. `drain status`
+lists the replicas moving, waiting for a node, blocked (with why), stopped
+by `--force`, the apps those stops leave short, the
 daemon copies that stay, the job runs still holding chunks there, and each
 run whose requeued chunks the node is still stopping, by run id and job
 name. The progress line names those runs too.
@@ -1304,7 +1310,8 @@ OK rows that say so (the check is one of `NOTE_CHECKS`). Four states that
 need a person's decision are warnings on the node: `drain-blocked` (workloads
 that can't move, each with its blocker as the API names it), `drain-waiting`
 (replicas whose replacement no other node can take, each with the
-scheduler's reason, #3218), `drain-timed-out` and `drain-forced-stops`. A drain an OS rollout owns
+scheduler's reason, #3218; its next step offers `--force`, which stops them
+and leaves their apps short, #3227), `drain-timed-out` and `drain-forced-stops`. A drain an OS rollout owns
 (#661) raises neither `drain-blocked`, `drain-waiting` nor operator advice: its row says what
 the rollout does next and points at `relish os status`, and
 `drain-timed-out` is raised only when the rollout has paused on it. The same pass in `causes.rs`

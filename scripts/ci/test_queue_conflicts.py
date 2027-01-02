@@ -24,6 +24,10 @@ class Repository:
         self.git("init", "--quiet", "--initial-branch=train")
         self.git("config", "user.email", "test@example.com")
         self.git("config", "user.name", "Test")
+        # Git may start its housekeeping in the background after a commit or a
+        # merge, and it then writes to `.git` while the clean-up deletes it.
+        self.git("config", "maintenance.auto", "false")
+        self.git("config", "gc.auto", "0")
 
     def git(self, *arguments):
         result = subprocess.run(["git", *arguments], cwd=self.path, capture_output=True,

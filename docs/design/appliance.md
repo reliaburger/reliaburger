@@ -60,7 +60,7 @@ package's test helpers in `/usr/libexec/buildah` (97 MB of the package's
 EROFS image went from 667 MB to 721 MB of the slot's 1,100 MB. `image/tests/builder_packages.py` checks the
 config and each built manifest, and CI's seeded pair builds the tour's burger
 on two appliances. With no node able to build, bun still refuses with
-`NO_BUILDER_ERROR` (`src/bun/build_runner.rs`), which names the ways out.
+`no_builder_error` (`src/bun/build_runner.rs`), which names the ways out.
 
 The image's runc isn't Ubuntu's package (#2909). `mkosi.conf` pins an
 upstream release, `RUNC_VERSION` and the SHA-256 of its `runc.tar.xz`, in

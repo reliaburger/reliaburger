@@ -157,7 +157,7 @@ impl std::fmt::Display for Listed {
 /// Where a move's data comes from, for a listing: its source, or for a
 /// restore the archive (#2115).
 fn from_label(record: &MoveRecord) -> String {
-    if record.is_restore() {
+    if record.mode == MoveMode::Restore {
         "archive".to_string()
     } else {
         record.source.to_string()
@@ -166,9 +166,15 @@ fn from_label(record: &MoveRecord) -> String {
 
 /// The outcome in words, which `relish move status` leads with.
 pub fn outcome(record: &MoveRecord) -> &'static str {
-    if let Some(restore) = &record.restore {
+    // The mode says it's a restore. Its source is left out of the answer
+    // to a scoped token, and with it whether the app was stopped.
+    if record.mode == MoveMode::Restore {
+        let app_stopped = record
+            .restore
+            .as_ref()
+            .is_some_and(|restore| restore.app_stopped);
         return match record.phase {
-            MovePhase::Completed if restore.app_stopped => {
+            MovePhase::Completed if app_stopped => {
                 "restored; the app stays stopped on its new home: apply it again (`relish apply`) to start it"
             }
             MovePhase::Completed => "restored",
@@ -206,7 +212,7 @@ pub fn transfer_line(record: &MoveRecord, now_unix_ms: u64) -> Option<String> {
 /// What's still open about a move at `now_unix_ms`, if anything.
 pub fn unresolved(record: &MoveRecord, now_unix_ms: u64) -> Option<String> {
     use MovePhase::*;
-    if let Some(restore) = &record.restore {
+    if record.mode == MoveMode::Restore {
         match record.phase {
             Prepared => {
                 return Some(format!(
@@ -217,8 +223,10 @@ pub fn unresolved(record: &MoveRecord, now_unix_ms: u64) -> Option<String> {
             // The leader's count, noted on the record (#2114).
             StateReady => {
                 return Some(
-                    match restore
-                        .writer_lease_until_unix_ms
+                    match record
+                        .restore
+                        .as_ref()
+                        .and_then(|restore| restore.writer_lease_until_unix_ms)
                         .filter(|until| *until > now_unix_ms)
                     {
                         Some(until) => format!(
@@ -447,6 +455,41 @@ mod tests {
         );
         assert_eq!(
             unresolved(&record, 151_000).as_deref(),
+            Some("waiting for activation")
+        );
+    }
+
+    /// A token scoped to some apps reads its own restore without the
+    /// archive's details (`restore` is left out). It's still shown as a
+    /// restore, not as a move carrying volumes from the old home.
+    #[test]
+    fn a_restore_read_without_its_source_still_reads_as_a_restore() {
+        let mut record = fenced(None);
+        record.mode = MoveMode::Restore;
+        record.restore = None;
+        assert_eq!(
+            Shown(record.clone(), 120_000).to_string(),
+            "m4 default/db-0: archive -> node-3, in progress; nothing has changed yet\n\
+             \x20 phase:        source-fenced\n\
+             \x20 epoch:        3\n\
+             \x20 requested by: alice\n\
+             \x20 unresolved:   waiting for node-3 to unpack the archives\n"
+        );
+        assert!(
+            render_moves(std::slice::from_ref(&record)).contains("archive -> node-3"),
+            "{}",
+            render_moves(std::slice::from_ref(&record))
+        );
+        record.phase = MovePhase::Completed;
+        assert_eq!(outcome(&record), "restored");
+        record.phase = MovePhase::Cancelled;
+        assert_eq!(
+            outcome(&record),
+            "cancelled; the app's volumes are as they were"
+        );
+        record.phase = MovePhase::StateReady;
+        assert_eq!(
+            unresolved(&record, 1).as_deref(),
             Some("waiting for activation")
         );
     }

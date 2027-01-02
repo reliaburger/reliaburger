@@ -751,6 +751,11 @@ enum Command {
         /// it, someone else's lease refuses the change, naming them.
         #[arg(long)]
         break_lease: bool,
+        /// Build the file's `[build.*]` sections first, as `relish build`
+        /// does, and apply only if every one of them built. The file must
+        /// be a local one. With --dry-run, say what it would build.
+        #[arg(long, conflicts_with = "rerun_jobs")]
+        build: bool,
         /// Return once every app in the file runs its replicas, passes its
         /// health checks and has finished rolling out, printing progress.
         /// Exits 1 when one isn't ready in time, naming it and why; 3, 4 or
@@ -1009,9 +1014,11 @@ enum Command {
     /// one stops, so no app drops below its replica count less its
     /// `max_unavailable`. An app whose data is on the node (a managed
     /// volume or a host path) blocks the drain by name; `--force` stops it
-    /// and leaves its data where it is. Waits until the node is drained,
-    /// the timeout passes or only blocked work is left; only a drained
-    /// node exits 0. The node stays cordoned until `relish uncordon`. With
+    /// and leaves its data where it is. A replica no other node can take
+    /// is listed as waiting, with the scheduler's reason; `--force`, run
+    /// once it waits, stops it too, and its app runs short until `relish
+    /// uncordon`. Waits until the node is drained, the timeout passes or
+    /// only blocked work is left; only a drained node exits 0. The node stays cordoned until `relish uncordon`. With
     /// `--move-volumes`, apps with a managed volume move cold instead of
     /// blocking it.
     #[command(args_conflicts_with_subcommands = true, arg_required_else_help = true)]
@@ -1026,14 +1033,17 @@ enum Command {
         #[arg(long, default_value = "30m")]
         timeout: String,
         /// Stop the workloads that can't move, leaving their data on the
-        /// node. They stay stopped until `relish uncordon`.
+        /// node, and the replicas listed as waiting because no other node
+        /// can take them, whose apps then run short. They stay stopped
+        /// until `relish uncordon`.
         #[arg(long)]
         force: bool,
         /// Start the drain and return without following it.
         #[arg(long)]
         no_wait: bool,
+        // Cold volume moves are #657.
         /// Move apps with a managed volume cold: each stops, its volume
-        /// travels to another node, and it starts there (#657). Without it
+        /// travels to another node, and it starts there. Without it
         /// they block the drain. A host path still blocks it.
         #[arg(long)]
         move_volumes: bool,
@@ -3082,7 +3092,8 @@ enum FaultAction {
         #[command(flatten)]
         targeting: reliaburger::relish::fault::FaultTargeting,
     },
-    /// Throttle bandwidth to a service (not implemented yet: Bun refuses it, #366).
+    // Bandwidth faults are #366.
+    /// Throttle bandwidth to a service (not implemented yet: Bun refuses it).
     Bandwidth {
         /// Target service name.
         target: String,
@@ -3226,6 +3237,7 @@ async fn main() -> ExitCode {
             dry_run,
             rerun_jobs,
             break_lease,
+            build,
             wait,
             timeout,
         } => match reliaburger::relish::manifest::ManifestSource::parse(
@@ -3233,6 +3245,21 @@ async fn main() -> ExitCode {
             path.as_deref().or(file.as_deref()).unwrap_or_default(),
         ) {
             Err(error) => Err(error),
+            Ok(source) if build && dry_run => {
+                reliaburger::relish::apply_build::dry_run(&source, cli.output).await
+            }
+            Ok(source) if build => {
+                use reliaburger::relish::{apply_build, apply_wait};
+                let wait = wait.then_some(timeout);
+                // Exits as `--wait` does: 1 only for "applied, not ready".
+                return match apply_build::run(&source, cli.output, break_lease, wait).await {
+                    Err(error) => {
+                        report(&error);
+                        ExitCode::from(apply_wait::failure_exit_code(&error))
+                    }
+                    outcome => finish_outcome(outcome),
+                };
+            }
             Ok(source) if wait => {
                 use reliaburger::relish::apply_wait;
                 // Without --timeout the wait outlives the slowest app's
@@ -6837,7 +6864,7 @@ mod tests {
     fn parse_apply_command() {
         let cli = parse(&["relish", "apply", "config.toml"]).unwrap();
         assert!(
-            matches!(cli.command, Command::Apply { ref path, file: None, dry_run: false, rerun_jobs: false, break_lease: false, wait: false, timeout: None } if path.as_deref() == Some("config.toml"))
+            matches!(cli.command, Command::Apply { ref path, file: None, dry_run: false, rerun_jobs: false, break_lease: false, build: false, wait: false, timeout: None } if path.as_deref() == Some("config.toml"))
         );
     }
 
@@ -6868,6 +6895,27 @@ mod tests {
 
     /// #2240: `--wait` takes no value, so `apply --wait app.toml` reads
     /// the file as the manifest; `--timeout` bounds it and needs it.
+    #[test]
+    fn parse_apply_build_alone_with_wait_and_with_dry_run() {
+        for (flags, waits, dry) in [
+            (vec!["--build"], false, false),
+            (vec!["--build", "--wait", "--timeout", "90s"], true, false),
+            (vec!["--build", "--dry-run"], false, true),
+        ] {
+            let args: Vec<&str> = ["relish", "apply", "app.toml"]
+                .into_iter()
+                .chain(flags)
+                .collect();
+            let cli = parse(&args).unwrap();
+            assert!(
+                matches!(cli.command, Command::Apply { build: true, wait, dry_run, .. } if wait == waits && dry_run == dry)
+            );
+        }
+        // A job's rerun applies nothing, so there's nothing to build for.
+        let rerun = ["relish", "apply", "app.toml", "--build", "--rerun-jobs"];
+        assert!(parse(&rerun).is_err());
+    }
+
     #[test]
     fn parse_apply_wait_and_its_timeout() {
         let cli = parse(&["relish", "apply", "--wait", "app.toml"]).unwrap();
@@ -9700,6 +9748,13 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn no_help_text_cites_an_issue() {
+        use clap::CommandFactory;
+        let found = reliaburger::relish::command_reference::issue_citations(&mut Cli::command());
+        assert!(found.is_empty(), "{}", found.join("\n"));
     }
 
     #[test]

@@ -8,6 +8,7 @@
 /// with the council list sorted by `NodeId` for cross-node consistency.
 pub mod aggregator;
 pub mod assignment;
+mod early;
 pub mod transport;
 pub mod types;
 pub mod worker;

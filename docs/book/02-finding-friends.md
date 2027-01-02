@@ -112,6 +112,25 @@ Labels are stored in a `BTreeMap` rather than a `HashMap` because we need determ
 
 Labels travel in each node's gossip extension, not in membership updates, and every node copies what it hears onto the sender's membership record. The snapshot the scheduler and `relish nodes` read, though, is only republished when a digest of the membership changes, and that digest held each member's id, state, incarnation and roles. The V02 soak restarted a node with a new label. It came back quickly enough that nobody suspected it, so its state and incarnation didn't move, the digest didn't move, and the new label never left the internal record: the app pinned to it could never be scheduled. The digest now includes labels and addresses. A snapshot is cheap; a change the scheduler can't see isn't.
 
+Membership updates carry no labels, so what is a node's label map before the node itself has spoken? For a long time it was an empty map, and an empty map also means "this node has no labels". On 1 January 2027 a release check lost an app's data to that (#3454). A node had been off for over five minutes, long enough to be reaped. It came back, and as far as the logs let us tell, the leader heard of it from a third node first, so for a moment it listed the node with no labels. The app required one, so the scheduler concluded that the node no longer matched, gave up the app's home, and started it on another node with an empty volume.
+
+In Go you might reach for a nil map, and hope every reader remembers to check. Rust lets the type say it:
+
+```rust
+pub enum NodeLabels {
+    /// The node hasn't told us yet.
+    Unheard,
+    /// What the node said. Empty when it said it has none.
+    Heard(BTreeMap<String, String>),
+}
+```
+
+An `Option<BTreeMap<..>>` would hold the same two cases, but it invites `.unwrap_or_default()`, which turns "don't know" straight back into "none". `NodeLabels` has no `Default`, so every place that builds one has to say which it means, and changing the field's type made the compiler list every reader. Each then got its own answer to "what if we don't know?". Comparing with an app's `required` list gives `Matches`, `Differs` or `Unknown`. Only `Differs` moves anything that's already there; `Unknown` waits. A new replica goes only to a node known to match. The type can't tell who caused a `Differs`, though. If someone takes the label off the node itself, the scheduler sees the same mismatch as when the app's owner asks for other nodes, and the app still leaves its volume behind ([#3457](https://github.com/reliaburger/reliaburger/issues/3457)).
+
+The test doesn't wait for the race. `a_placed_volume_app_stays_while_its_nodes_labels_are_unheard` hands a real gossip node a relayed update about `home`, before any datagram from `home`, and runs a scheduling pass over the result. That fails every time without the fix. On a real cluster the gap is short, and most returns miss it.
+
+Gossip also has a limit on labels: 16 of them, 64 bytes a part, 512 bytes in all. The sender used to drop the rest in silence, which is the same mistake in slow motion, since the other nodes would never know. `NodeSection::validate` now refuses such a config when Bun starts. It also builds the largest probe a node with this name and these labels could send, with the longest leader name, a recovery id and a job summary, and refuses if its directory wouldn't fit.
+
 "A snapshot is cheap" turned out to be true once, not on every datagram. `run` publishes after every probe tick *and* every received datagram, and each publish cloned every member (id, labels, resources) into a snapshot, cloned them again into a digest, sorted it, compared it, and then did all of that once more for the roster. An audit in 0.3.4 measured it (#2439): with five labels per member, a datagram that changed nothing cost 813 µs of the gossip task's time at 1,000 members and 12.8 ms at 10,000, on the one task that also has to answer probes within 200 ms. A node gets several datagrams a second.
 
 The fix is a version counter on `MembershipTable`. Every method that changes something a snapshot shows bumps it: `apply_update` and `add_node` when they change a member, `suspect`, `declare_dead`, the reaps, `set_roles` when a flag actually flips, and two new narrow methods, `set_labels` and `acknowledge`, which replaced the places that reached into a record with `get_mut` on every datagram. `get_mut` itself still exists, and it bumps the version whatever the caller does with the reference: it can't know, so it has to assume a change. A spurious publish costs a snapshot; a missed one hides a change from the scheduler. `publish_membership` returns straight away when the version and the council roles (`watch::Receiver::has_changed`) are both where they were at the last publish. The digest comparison stays behind it, so a bump that changed nothing visible still publishes nothing. The same benchmark, `gossip_publish_after_datagram`, now reads about 210 ns per datagram at both sizes. `a_datagram_that_changes_nothing_takes_no_snapshot` took 100 snapshots for 50 datagrams before; `every_visible_change_still_publishes` checks an ACK that clears a suspicion, a relabel and new council roles still go out.
@@ -809,6 +828,25 @@ If you absolutely need faster rejoins (testing, development), reduce `cleanup_ti
 Reaping has a nasty corner. The first node in a cluster starts with no seeds; the others find it, and gossip teaches it their addresses. Now cut that first node off from everyone for longer than the cleanup timeout. It marks every peer dead and reaps them. When the network comes back, it has an empty membership table and an empty seed list, and nobody is probing it either. We found this while testing node-fault expiry: the fault lifted cleanly, but the node had forgotten its way home.
 
 So Mustard remembers up to sixteen peers it has talked to directly, separately from live membership, and each cycle probes one of them if it's missing or not alive. A graceful `Left` removes the contact. On the far side, the peer may still hold the returning node as `Dead` long after the piggyback queue stopped repeating that claim, so a direct ping or ack now carries any non-alive claim about its recipient. The recipient refutes it with a higher incarnation, the normal way; we never flip `Dead` back to `Alive` just because a datagram arrived.
+
+Those contacts live in memory, so a restart forgets them. For the first node we'd covered that: with no seeds in its config, it reads the addresses of the council members from its own Raft store. Every other node had a seed, so we left it alone. But that seed is usually the first node, because that's the one address `relish setup` knows when it writes the config. In a four-node test cluster for 0.4.3 we left the first node off and killed Bun on the other three, as a power cut would. Each came back, kept probing a machine that wasn't there, and reported a lost quorum. Three healthy nodes were waiting for one dead one (#3509).
+
+The condition was the bug: `if params.seeds.is_empty()` chose *either* the config *or* the saved members. Now a restarted node uses both:
+
+```rust
+if !store_fresh {
+    node.set_seeds(with_restored_peers(
+        params.seeds.clone(),
+        restored_members(council.raft()).await,
+        raft_id,
+        port_offset,
+    ));
+}
+```
+
+`restored_members` asks openraft for the membership it has just loaded from disk. `with_raft_state` takes a closure, runs it inside the Raft task and sends the result back, so we clone the few addresses we need and never hold a reference into state that another task owns. The older code polled a metrics channel every 100 ms for up to three seconds, because an empty answer there could also mean "not loaded yet". Asking the task itself has no such doubt, which matters now that every node takes this path: a node that never had a seat has nothing saved, and would have waited the three seconds at each start.
+
+`params.seeds` itself stays as it was. An empty list there also means "you're the first node, start a cluster", and a node that mixed up the two questions could start a second one. That's why only gossip gets the longer list. And a node without a council seat still has only its configured addresses, so list more than one.
 
 ### Testing convergence
 
@@ -2630,6 +2668,8 @@ There's no `Result` here, because a short placement isn't an error the caller ca
 The pass keeps every replica that found a node, reservations and all, so the apps planned after it see the room it took. It records `Unschedulable { placed, wanted, reason }` per short app, and the leader writes the set to the council the same way it writes quota blocks: `RaftRequest::Unschedulable`, only when the set changes. `relish status` prints `web (namespace default) is unschedulable: placed 2 of 3 replicas: no node that can run it has room`, `relish inspect` adds an `Unplaced:` line, and `relish wtf` raises an `unschedulable` warning.
 
 Our first version of this had a hole, and CI found it. A lone node restarting into a new binary reported itself not ready for a moment. Its replica stopped holding, there was nowhere else to put it, and "place what fits" placed nothing and committed exactly that: an empty placement list, which retired the node's only workload. The old all-or-nothing code had hidden this by accident, since its error path committed nothing at all. The rule we wanted is narrower: nothing moves unless it has somewhere to go. A replica that no longer holds and finds no other node stays committed where it was (it isn't counted as placed), and moves when a node can take it. `a_replica_with_nowhere_to_go_stays_where_it_was` pins it. A pinned app on a dead node is the common case, and what the replica left there means to someone reading `relish status` is in [Built for Humans and Their Agents](19-built-for-agents.md#unknown-is-not-unplaceable).
+
+That rule broke a check written before it. Just before the leader commits a pass, it reads the member list once more, in case a node died while it was planning. The check asked whether *every* placement in the pass was on a live node, and the replica we'd just decided to leave on its dead node never is. So when an app lost two replicas and only one fitted elsewhere, the whole pass was thrown away, for every app in the cluster, and so was the next one, without a log line. The question we meant was about placements the pass *adds*. `added_on_a_node_that_left` compares each one with what's already committed, by app, node and ordinal, and returns the first new one on a node that has gone. Its return type is `Option<(&'a AppId, &'a Placement)>`: the `'a` tells the compiler that the references point into the decisions we passed in, so nothing is copied, and that they can't outlive them. A node that does die in that gap still holds back the whole pass, because another app may have been planned into the room this one was leaving. The log now says so, and the next pass plans without the node.
 
 Two more things were needed to keep it quiet. A short app is never converged, so the pass plans it every tick, and every tick it comes up with the same two placements. Committing those again would add a Raft entry every two seconds for nothing, so the pass compares the plan with what's committed and skips an identical one. And the log: the leader compares the recorded set with the planned one and logs only a change (`shortfall_changes`), with a `placement` event when an app becomes short and when it clears. `cannot_place_is_logged_once_per_change` checks that a steady shortfall says nothing.
 

@@ -758,7 +758,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 identity_mount: None,
                 launch_failure: None,
                 restart_cause: None,
+                last_exit: None,
                 became_ready: false,
+                rollout_check: None,
             },
         );
         self.supervisor
@@ -991,7 +993,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     identity_mount,
                     launch_failure: None,
                     restart_cause: None,
+                    last_exit: None,
                     became_ready: false,
+                    rollout_check: None,
                 },
             );
         }

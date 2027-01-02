@@ -196,6 +196,24 @@ pub struct OrphanRefusalObservation {
     pub timestamp: u64,
 }
 
+/// An app that stopped on a node whose last snapshot of its volumes failed
+/// every time (#3367): the node's `stop` event with `last_snapshot` =
+/// `failed`, with no later event saying the app started there again or
+/// someone took a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastSnapshotFailureObservation {
+    /// The node that holds the volumes.
+    pub node: String,
+    /// Application name.
+    pub app: String,
+    /// Application namespace.
+    pub namespace: String,
+    /// Why the last try failed.
+    pub error: String,
+    /// Unix timestamp, in seconds, of the last try.
+    pub timestamp: u64,
+}
+
 /// One current or recent deploy operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeployObservation {
@@ -253,6 +271,10 @@ pub struct ReplicaObservation {
     /// the cluster and the app waits for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_home_away: Option<String>,
+    /// The node holding the app's managed volume, when the leader hasn't
+    /// heard that node's labels yet and the app waits for them (#3454).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_home_unheard: Option<crate::bun::diagnostics::UnheardVolumeHome>,
     /// The nodes a council recovery holds the app on, each starting it
     /// only on a volume it already has (#3309).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -272,6 +294,10 @@ pub struct ReplicaObservation {
     /// Instances the runtime refused to launch, with why (#881).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub launch_failures: Vec<LaunchFailureObservation>,
+    /// Instances that aren't ready because their process exited and they're
+    /// starting again, with how it ended: `exited with code 1` (#3444).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exited: Vec<LaunchFailureObservation>,
     /// Sidecars the node refused to start again beside a running instance,
     /// with why (#2335). `instance` names the sidecar.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -474,6 +500,38 @@ pub struct OrphanVolumeObservation {
     pub owed_copy: Option<String>,
 }
 
+/// A move's tombstone whose move didn't complete (#3189): the move was
+/// released or needs recovery, so the node keeps the old copy until
+/// someone removes it, and it may be the replica's last good one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveTombstoneObservation {
+    /// The node that holds it: the move's source.
+    pub node_id: String,
+    /// The namespace of the app it was made for.
+    pub namespace: String,
+    /// The app it was made for.
+    pub app: String,
+    /// The ordinal of the replica that moved.
+    pub ordinal: u32,
+    /// The tombstone's path in `relish volumes`
+    /// (`/data.move-tombstone-m4-e2`).
+    pub path: String,
+    /// Bytes it holds on the node's disk.
+    pub disk_bytes: u64,
+    /// The move that set it aside.
+    pub move_id: crate::moves::MoveId,
+    /// How the move ended: `released` or `recovery-required`.
+    pub phase: crate::moves::MovePhase,
+    /// The node the move took the replica to.
+    pub target: String,
+    /// What kind of move set it aside: `cold`, `failover` or `restore`. A
+    /// failover's or a restore's may hold writes the new copy doesn't have.
+    pub mode: crate::moves::MoveMode,
+    /// Why the move ended that way, in the council's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// A node whose move fence keeps its placement reconciler from acting
 /// (#3099 review F1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -622,6 +680,8 @@ pub struct ClusterEvidence {
     pub image_collection: Evidence<Vec<ImageCollectionObservation>>,
     /// Managed volumes no app claims any more, on every node.
     pub orphan_volumes: Evidence<Vec<OrphanVolumeObservation>>,
+    /// Tombstones of moves that didn't complete, on every node (#3189).
+    pub move_tombstones: Evidence<Vec<MoveTombstoneObservation>>,
     /// Nodes whose move fence keeps their placement reconciler from acting.
     pub move_fence: Evidence<Vec<MoveFenceObservation>>,
     /// The nodes whose snapshot schedule uploads volume archives (#2114),
@@ -794,6 +854,8 @@ pub struct ApplicationEvidence {
     pub recent_logs: Evidence<Vec<LogObservation>>,
     /// Orphaned host workloads Bun refused to stop (#3102).
     pub orphan_refusals: Evidence<Vec<OrphanRefusalObservation>>,
+    /// Stopped apps whose last snapshot failed (#3367).
+    pub last_snapshot_failures: Evidence<Vec<LastSnapshotFailureObservation>>,
 }
 
 /// Complete timestamped input to the pure diagnosis engine.
@@ -850,7 +912,8 @@ pub struct WtfFinding {
     pub strands: Vec<String>,
 }
 
-/// The finding causing another (#2809).
+// #2809.
+/// The finding causing another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WtfCause {
     /// Its id, e.g. `node-dead`.
@@ -873,9 +936,11 @@ pub enum CauseRelation {
     VolumeHome,
     /// The scheduler hasn't moved it yet.
     AwaitingReplacement,
-    /// An active Smoker fault acts on the app (#2842).
+    // #2842.
+    /// An active Smoker fault acts on the app.
     Fault,
-    /// A forced drain holds its replicas stopped (#656).
+    // #656.
+    /// A forced drain holds its replicas stopped.
     ForcedDrain,
 }
 

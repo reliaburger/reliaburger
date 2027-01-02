@@ -113,7 +113,7 @@ pub struct BuildResult {
 /// Errors from build job execution.
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
-    #[error("build context {path:?} does not exist")]
+    #[error("build context {path:?} does not exist or isn't a directory")]
     ContextNotFound { path: PathBuf },
 
     #[error("dockerfile {path:?} not found in context")]
@@ -161,27 +161,32 @@ crate::error_chain::cause_from!(
     BuildError::Io(std::io::Error),
 );
 
-/// Validate a build spec before execution.
+/// Validate what a node uses of a build spec: the destination and the
+/// Dockerfile's path inside the context.
+///
+/// `spec.context` is a path on the client's disk. A node builds from the
+/// uploaded archive, so it mustn't look for that path on its own (#3439);
+/// the client checks it with [`check_context`].
 pub fn validate_build(spec: &BuildSpec) -> Result<PickleDestination, BuildError> {
     let dest = parse_pickle_destination(&spec.destination)?;
     validate_dockerfile_path(&spec.dockerfile)?;
+    Ok(dest)
+}
 
-    if spec.context.is_absolute() && !spec.context.exists() {
+/// Check that `context_dir`, on this machine, is a directory that holds
+/// `dockerfile`. The client calls this before it uploads the context.
+pub fn check_context(context_dir: &Path, dockerfile: &str) -> Result<(), BuildError> {
+    if !context_dir.is_dir() {
         return Err(BuildError::ContextNotFound {
-            path: spec.context.clone(),
+            path: context_dir.to_path_buf(),
         });
     }
-
-    if spec.context.is_absolute() && spec.context.exists() {
-        let dockerfile_path = spec.context.join(&spec.dockerfile);
-        if !dockerfile_path.exists() {
-            return Err(BuildError::DockerfileNotFound {
-                path: spec.dockerfile.clone(),
-            });
-        }
+    if !context_dir.join(dockerfile).is_file() {
+        return Err(BuildError::DockerfileNotFound {
+            path: dockerfile.to_string(),
+        });
     }
-
-    Ok(dest)
+    Ok(())
 }
 
 /// Tar a build context directory into bytes.
@@ -560,6 +565,9 @@ pub struct OciLayoutImage {
     pub top: OciLayoutTop,
     /// Empty for a single-platform image.
     pub platform_manifests: Vec<PlatformManifest>,
+    /// The architecture a single-platform image's config declares, if it
+    /// declares one. `None` for an index, whose entries name theirs.
+    pub architecture: Option<String>,
 }
 
 impl OciLayoutImage {
@@ -580,6 +588,12 @@ struct ManifestProbe {
     #[serde(rename = "mediaType")]
     media_type: Option<String>,
     manifests: Option<Vec<IndexEntry>>,
+    config: Option<ConfigDescriptor>,
+}
+
+#[derive(serde::Deserialize)]
+struct ConfigDescriptor {
+    digest: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -634,9 +648,18 @@ pub fn read_oci_layout(oci_dir: &Path) -> Result<OciLayoutImage, BuildError> {
     let top = parse_oci_index(&index_bytes)?;
     let probe = read_manifest_probe(oci_dir, &top.digest)?;
     let Some(entries) = probe.manifests else {
+        let architecture = match probe.config {
+            Some(config) => {
+                let bytes = std::fs::read(layout_blob_path(oci_dir, &config.digest)?)
+                    .map_err(|e| layout_error(format!("oci layout is missing its config: {e}")))?;
+                crate::grill::image::declared_architecture(&bytes)
+            }
+            None => None,
+        };
         return Ok(OciLayoutImage {
             top,
             platform_manifests: Vec::new(),
+            architecture,
         });
     };
 
@@ -678,6 +701,7 @@ pub fn read_oci_layout(oci_dir: &Path) -> Result<OciLayoutImage, BuildError> {
     Ok(OciLayoutImage {
         top,
         platform_manifests,
+        architecture: None,
     })
 }
 
@@ -783,17 +807,33 @@ fn os_and_architecture(platform: &str) -> String {
 
 /// Check that an export carries every platform the build asked for.
 ///
-/// A single-platform build (or one that names no platform) exports one
-/// image, so there is nothing to compare. A multi-platform build must export
-/// an index naming each requested platform: this is the check that would
-/// have caught `buildah push` quietly exporting only the builder's own
-/// architecture.
+/// A build for one platform exports one image, whose config must declare an
+/// architecture that platform's nodes run, by the rule they check it with.
+/// One that declares none passes, as it does on a node. A multi-platform
+/// build must export an index naming each requested platform: this is the
+/// check that would have caught `buildah push` quietly exporting only the
+/// builder's own architecture.
+///
+/// It trusts what Buildah wrote. Buildah declares the platform it was asked
+/// for, so a last stage whose `FROM` pins another one still passes.
 pub fn check_exported_platforms(
     requested: &[String],
     image: &OciLayoutImage,
 ) -> Result<(), BuildError> {
-    if requested.len() <= 1 {
-        return Ok(());
+    if let ([platform], []) = (requested, image.platform_manifests.as_slice()) {
+        let wanted = platform.split('/').nth(1).unwrap_or_default();
+        return match &image.architecture {
+            Some(declared) if !crate::grill::image::architecture_runs_on(declared, wanted) => {
+                Err(BuildError::MissingPlatforms {
+                    missing: requested.to_vec(),
+                    exported: crate::grill::image::offered_platforms([(
+                        "linux",
+                        declared.as_str(),
+                    )]),
+                })
+            }
+            _ => Ok(()),
+        };
     }
     let exported: Vec<String> = image
         .platform_manifests
@@ -1171,6 +1211,20 @@ mod tests {
         assert!(validate_build(&spec).is_err());
     }
 
+    /// The path is the client's, and a node that looked would fail a build it
+    /// can do, and tell the caller what's on its disk (#3439).
+    #[test]
+    fn a_node_accepts_a_context_that_only_the_client_has() {
+        let node = tempfile::tempdir().unwrap();
+        let mut spec = spec_with_destination("pickle://myapp:v1");
+        // One that isn't on this disk, and one that is but has no Dockerfile.
+        for context in [node.path().join("gone"), node.path().to_path_buf()] {
+            spec.context = context;
+            assert_eq!(validate_build(&spec).unwrap().name, "myapp");
+            execute_build(&spec, "sha256:abc", None).unwrap();
+        }
+    }
+
     // --- tar_context ---
 
     #[test]
@@ -1242,20 +1296,6 @@ mod tests {
         // Defaults to the Pickle registry port (5050), not the Bun API
         // port — see the X1 regression note on DEFAULT_PICKLE_PORT.
         assert!(job.local_tag.contains("5050"));
-    }
-
-    #[test]
-    fn execute_build_rejects_missing_context() {
-        let spec = BuildSpec {
-            context: PathBuf::from("/nonexistent/path/that/does/not/exist"),
-            dockerfile: "Dockerfile".into(),
-            destination: "pickle://app:v1".into(),
-            args: BTreeMap::new(),
-            namespace: None,
-            platform: vec!["linux/amd64".into()],
-        };
-        let err = execute_build(&spec, "sha256:abc", None).unwrap_err();
-        assert!(matches!(err, BuildError::ContextNotFound { .. }));
     }
 
     // --- buildah_build_args ---
@@ -1515,6 +1555,7 @@ mod tests {
     fn a_single_image_layout_has_no_platform_manifests() {
         let dir = tempfile::tempdir().unwrap();
         let digest = write_layout_blob(dir.path(), &image_manifest("amd64"));
+        write_layout_blob(dir.path(), b"amd64");
         write_layout_index(dir.path(), &digest, OCI_IMAGE_MANIFEST_MEDIA_TYPE);
         let image = read_oci_layout(dir.path()).unwrap();
         assert_eq!(image.top.digest, digest);
@@ -1638,6 +1679,7 @@ mod tests {
     fn a_single_image_layout_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let digest = write_layout_blob(dir.path(), &image_manifest("amd64"));
+        write_layout_blob(dir.path(), b"amd64");
         write_layout_index(dir.path(), &digest, OCI_IMAGE_MANIFEST_MEDIA_TYPE);
         drop_foreign_platform_variants(dir.path()).unwrap();
         assert_eq!(read_oci_layout(dir.path()).unwrap().top.digest, digest);
@@ -1712,10 +1754,57 @@ mod tests {
         }
     }
 
+    /// A layout holding one image, whose config is `config`.
+    fn write_single_image_layout(dir: &Path, config: &serde_json::Value) -> OciLayoutImage {
+        let config = write_layout_blob(dir, config.to_string().as_bytes());
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+            "config": { "digest": config, "size": 1 },
+            "layers": [],
+        });
+        let digest = write_layout_blob(dir, manifest.to_string().as_bytes());
+        write_layout_index(dir, &digest, OCI_IMAGE_MANIFEST_MEDIA_TYPE);
+        read_oci_layout(dir).unwrap()
+    }
+
+    /// #3376: one platform is the usual build, and its export has no index
+    /// to look in, so its config is checked as the nodes will check it.
+    #[test]
+    fn a_one_platform_export_must_be_for_the_platform_asked_for() {
+        for (declared, platform, passes) in [
+            (Some("arm64"), "linux/arm64", true),
+            (Some("arm64"), "linux/arm64/v8", true),
+            (Some("aarch64"), "linux/arm64", true),
+            (Some("amd64"), "linux/arm64", false),
+            (Some("amd64"), "linux/arm64/v8", false),
+            (Some("arm64"), "linux/amd64", false),
+            (None, "linux/arm64", true),
+            (Some(""), "linux/arm64", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = declared.map_or(
+                serde_json::json!({ "os": "linux" }),
+                |architecture| serde_json::json!({ "os": "linux", "architecture": architecture }),
+            );
+            let image = write_single_image_layout(dir.path(), &config);
+            match check_exported_platforms(&requested(&[platform]), &image) {
+                Ok(()) => assert!(passes, "{declared:?} for {platform} must fail"),
+                Err(BuildError::MissingPlatforms { missing, exported }) => {
+                    assert!(!passes, "{declared:?} for {platform} must pass");
+                    assert_eq!(missing, [platform]);
+                    assert_eq!(exported, [format!("linux/{}", declared.unwrap())]);
+                }
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        }
+    }
+
     #[test]
     fn a_single_image_export_fails_a_multi_platform_build() {
         let dir = tempfile::tempdir().unwrap();
         let digest = write_layout_blob(dir.path(), &image_manifest("arm64"));
+        write_layout_blob(dir.path(), b"arm64");
         write_layout_index(dir.path(), &digest, OCI_IMAGE_MANIFEST_MEDIA_TYPE);
         let image = read_oci_layout(dir.path()).unwrap();
         assert!(

@@ -970,7 +970,7 @@ impl Gossip {
                 gossip_address: *address,
                 state: *state,
                 incarnation: 1,
-                labels: Default::default(),
+                labels: crate::meat::NodeLabels::Heard(Default::default()),
             })
             .collect();
         *self.live.write().await = roster
@@ -982,6 +982,76 @@ impl Gossip {
             .refresh(roster, &Default::default(), std::time::Instant::now())
             .await;
     }
+}
+
+/// #3454: the leader's answer about its apps knows which members' labels
+/// gossip hasn't heard, so an app waiting for its volume's home says why.
+#[tokio::test]
+async fn the_leader_says_an_app_waits_for_its_volume_homes_labels() {
+    use crate::council::RaftRequest;
+    use crate::meat::types::{Placement, Resources, SchedulingDecision};
+    use crate::mustard::state::NodeState::Alive;
+
+    let council = super::tests::seeded_council("unheard-home").await;
+    let app_id = AppId::new("db", "default");
+    let spec: Box<crate::config::app::AppSpec> = Box::new(
+        toml::from_str(
+            "image = \"x:1\"\nplacement = { required = [\"disk=ssd\"] }\n\
+             [[volumes]]\npath = \"/data\"\n",
+        )
+        .unwrap(),
+    );
+    let apply = RaftRequest::AppSpec {
+        app_id: app_id.clone(),
+        spec,
+    };
+    let decision = |placements| {
+        RaftRequest::SchedulingDecision(SchedulingDecision {
+            app_id: app_id.clone(),
+            placements,
+        })
+    };
+    let placement = Placement {
+        node_id: crate::meat::NodeId::new("peer"),
+        resources: Resources::new(100, 64 * 1024 * 1024, 0),
+        ordinal: 0,
+    };
+    // Placed once, then not, as after a stop: only its last home is known.
+    for request in [apply, decision(vec![placement]), decision(Vec::new())] {
+        let written = super::tests::write_admission_fixture(&council, request)
+            .await
+            .unwrap();
+        assert!(
+            !matches!(written, crate::council::CouncilResponse::Refused { .. }),
+            "{written:?}"
+        );
+    }
+
+    let gossip = Gossip::new();
+    let address = SocketAddr::from(([127, 0, 0, 1], 1));
+    gossip.set(&[("peer", address, Alive)]).await;
+    let mut setup = Setup::new(spawn_agent(Vec::new(), Vec::new()));
+    setup.council = Some(council);
+    setup.members = Some(Arc::clone(&gossip.live));
+    setup.known = Some(gossip.known.clone());
+    setup.node_name = Some("local".to_string());
+    let app = setup.router().await;
+    let waits_for = || async {
+        let (status, body) = get(app.clone(), "/v1/diagnostics/apps", None).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let apps: Vec<crate::bun::diagnostics::DesiredAppEvidence> =
+            serde_json::from_slice(&body).unwrap();
+        apps[0].volume_home_unheard.clone().map(|home| home.node)
+    };
+    assert_eq!(waits_for().await, None);
+
+    let mut peer = gossip.known.roster().await;
+    peer[0].labels = crate::meat::NodeLabels::Unheard;
+    gossip
+        .known
+        .refresh(peer, &Default::default(), std::time::Instant::now())
+        .await;
+    assert_eq!(waits_for().await, Some("peer".to_string()));
 }
 
 /// A router for node `local` whose council places `web` on node `peer`.

@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -67,11 +68,17 @@ pub fn provably_older(candidate: &str, bound: &str) -> bool {
                 && bound_council != "-"))
 }
 
-/// How many polls in a row may name a council the fence has left before
-/// the node follows it anyway ([`MoveFence::rebind`]). A lagging answer
-/// comes from a leader that hasn't applied the latest entry yet, which
-/// takes it seconds; at one poll every two seconds this is a minute.
-pub const STALE_REBIND_AFTER: u32 = 30;
+/// How long the node must go on hearing one council the fence has left
+/// before it follows that council anyway ([`MoveFence::rebind`]). A lagging
+/// answer comes from a leader that hasn't applied the latest entry yet, which
+/// takes it seconds.
+///
+/// It's time spent hearing answers, not a number of them, nor the time since
+/// the first: a node that stalls and then polls in a burst hears one moment
+/// of a lagging leader many times over (#3448).
+/// [`MoveGuard::admit`](crate::cluster::move_guard::MoveGuard::admit) counts
+/// it.
+pub const STALE_REBIND_AFTER: Duration = Duration::from_secs(60);
 
 /// What [`MoveFence::bind`] made of a council generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,7 +180,7 @@ impl MoveFence {
 
     /// Bind the fence to `generation` even though it left that council
     /// once, and empty it. For a node whose answers have named a council
-    /// it left for [`STALE_REBIND_AFTER`] polls in a row: that is no
+    /// it left for [`STALE_REBIND_AFTER`]: that is no
     /// lagging answer but the council the cluster now runs (two recoveries
     /// at one epoch, say, #694), and following it forever as stale would
     /// leave the node acting on nothing. Returns how many entries it
@@ -219,7 +226,7 @@ pub enum FenceProblem {
     Unreadable,
     /// The leader's answers name a council the fence has left. The node
     /// skips them, and follows that council anyway after
-    /// [`STALE_REBIND_AFTER`] in a row.
+    /// [`STALE_REBIND_AFTER`] of hearing nothing else.
     StaleCouncil,
 }
 

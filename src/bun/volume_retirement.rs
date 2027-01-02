@@ -270,6 +270,7 @@ mod tests {
     ) -> DesiredAppEvidence {
         DesiredAppEvidence {
             drain_waiting: Vec::new(),
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             app: app.to_string(),
             namespace: namespace.to_string(),
@@ -280,6 +281,7 @@ mod tests {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             volume_homes: homes.iter().map(ToString::to_string).collect(),
             managed_volumes: volumes.iter().map(ToString::to_string).collect(),

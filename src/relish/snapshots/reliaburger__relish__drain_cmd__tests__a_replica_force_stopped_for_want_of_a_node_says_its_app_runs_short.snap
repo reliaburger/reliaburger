@@ -1,0 +1,10 @@
+---
+source: src/relish/drain_cmd.rs
+expression: render_status(&status)
+---
+node-2: drained (started by alice)
+  forced: what can't move is stopped, its data left in place, and so is what was waiting for a node
+  stopped  default/web replica 1: forced; it had no other node that could take it (no ready node has its required labels), and stays stopped until uncordon
+  short    default/web runs 1 replica short until uncordon: --force stopped what no other node could take
+  stays    system/ship replica 2: a daemon set runs on every node
+node-2 is drained and stays cordoned: do the maintenance, then `relish uncordon node-2`

@@ -114,6 +114,12 @@ current by itself. Keep the directory whole when you move it. Then give the node
 config with `[cluster] name` matching the cluster and `join` listing an
 existing member's gossip address (port 9443), and start `bun --cluster`.
 
+List more than one member in `join` if you can. After a restart a node looks for
+the cluster through these addresses and through the council members it had
+saved. A node without a council seat has saved none, so if the only address it
+lists is down, it stays out until that node is back. `relish setup` lists just
+the first node.
+
 On Linux as root, Bun runs its own nftables perimeter: only cluster members
 reach the API (9117) and the cluster ports. List a joining node's address in
 the members' `[security] bootstrap_peers` so it can enrol before gossip knows
@@ -255,6 +261,22 @@ status` shows how many are used (`Retired: 3 of 65536 node identities`), and
 `relish wtf` warns with `council-retired-identities-nearly-full` from 90%. If
 you replace workers often, give a returning machine its old name back rather
 than retiring it and enrolling a new one.
+
+**Never do that with a machine that has a council seat and lost its disk.**
+Under its old name it would still have a vote, but no memory of what the
+council had accepted, and an accepted change could be lost. Enrol it as a new
+node, under a new name. While most of the council is up, the leader gives the
+dead member's seat to a live node that has caught up, which can be this one.
+That worked in our one trial, on three virtual machines.
+
+Without node certificates (`require_mtls = false`), give it a new address too:
+there the leader knows a member only by its address, and would take the new
+node for the old one. We haven't tried that.
+
+The old name is free to use again once its seat is gone. To check, ask the
+leader as in step 1 of [A node that lost its
+seat](12_operations.md#a-node-that-lost-its-seat-while-it-was-down): the name
+must be in neither `council` nor `learners`.
 
 ## Contributors: clusters from a checkout
 

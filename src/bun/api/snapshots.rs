@@ -53,7 +53,7 @@ async fn route_or_answer(
         return None;
     }
     let source = super::node_info::DesiredAppsSource::Caller(directory);
-    let apps = match super::node_info::gather_desired_apps(state, source).await {
+    let apps = match super::node_info::gather_desired_apps(state, source, None).await {
         Ok(apps) => apps,
         Err(error) => {
             return Some(snapshot_refusal(
@@ -65,12 +65,20 @@ async fn route_or_answer(
             ));
         }
     };
-    let homes = apps
+    let own_name = local_node_name(state);
+    let mut homes = Vec::new();
+    if let Some(app) = apps
         .into_iter()
         .find(|app| app.namespace == request.namespace && app.app == request.app)
-        .map(|app| app.volume_homes)
-        .unwrap_or_default();
-    match snapshot_route(&local_node_name(state), &homes) {
+    {
+        // A copy a forced drain stopped a replica on isn't among the homes
+        // while another replica runs, but here it's the one meant (#3367).
+        if app.force_stopped_on.contains(&own_name) {
+            return None;
+        }
+        homes = app.volume_homes;
+    }
+    match snapshot_route(&own_name, &homes) {
         SnapshotRoute::Here => None,
         SnapshotRoute::Forward(node) => Some(forward_snapshot(state, &node, request).await),
         SnapshotRoute::Ambiguous(nodes) => Some(snapshot_refusal(

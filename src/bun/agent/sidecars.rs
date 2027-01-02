@@ -339,7 +339,8 @@ pub(super) async fn wait_sidecar_ready<G: Grill>(
             }
             Ok(report) => {
                 passes = 0;
-                last = crate::bun::health::failure_words(report.status, report.output.as_deref())
+                last = report
+                    .failure()
                     .unwrap_or_else(|| format!("{:?}", report.status));
             }
             Err(error) => {

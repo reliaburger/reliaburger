@@ -43,7 +43,7 @@ expression: value
         ],
         "resource": "node.gym-3",
         "strands": "no app",
-        "title": "node gym-3 is Dead"
+        "title": "node gym-3 is dead"
       }
     ],
     "faults": {

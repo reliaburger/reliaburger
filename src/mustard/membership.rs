@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::meat::NodeId;
+use crate::meat::{NodeId, NodeLabels};
 
 use super::message::MembershipUpdate;
 use super::state::{self, NodeState};
@@ -56,8 +56,9 @@ pub struct NodeMembership {
     pub state_changed: Instant,
     /// Resource summary, updated via gossip piggyback.
     pub resources: Option<ResourceSummary>,
-    /// Node labels (zone, region, etc.), set at join time.
-    pub labels: BTreeMap<String, String>,
+    /// Node labels (zone, region, etc.). Only the node's own datagrams carry
+    /// them, so they're unheard for a member known only by another's word.
+    pub labels: NodeLabels,
     /// Whether this node is a council member.
     pub is_council: bool,
     /// Whether this node is the current Raft leader.
@@ -183,7 +184,8 @@ impl MembershipTable {
                         last_ack: now,
                         state_changed: now,
                         resources: None,
-                        labels: BTreeMap::new(),
+                        // Another node's word, which carries no labels.
+                        labels: NodeLabels::Unheard,
                         is_council: false,
                         is_leader: false,
                     },
@@ -207,7 +209,7 @@ impl MembershipTable {
         node_id: NodeId,
         address: SocketAddr,
         incarnation: u64,
-        labels: BTreeMap<String, String>,
+        labels: impl Into<NodeLabels>,
         now: Instant,
     ) -> bool {
         use std::collections::hash_map::Entry;
@@ -247,7 +249,7 @@ impl MembershipTable {
                     last_ack: now,
                     state_changed: now,
                     resources: None,
-                    labels,
+                    labels: labels.into(),
                     is_council: false,
                     is_leader: false,
                 });
@@ -341,15 +343,16 @@ impl MembershipTable {
         self.members.get_mut(node_id)
     }
 
-    /// Set a member's labels. Returns `true` if they changed.
+    /// Record the labels a member says it has; an empty set is an answer too.
+    /// Returns `true` if they changed, or were unheard until now.
     pub fn set_labels(&mut self, node_id: &NodeId, labels: &BTreeMap<String, String>) -> bool {
         let Some(member) = self.members.get_mut(node_id) else {
             return false;
         };
-        if member.labels == *labels {
+        if member.labels.heard() == Some(labels) {
             return false;
         }
-        member.labels = labels.clone();
+        member.labels = NodeLabels::Heard(labels.clone());
         let active = !member.state.is_down();
         self.touch_member(active, active);
         true
@@ -468,7 +471,8 @@ pub struct MembershipSnapshot {
     pub incarnation: u64,
     pub is_council: bool,
     pub is_leader: bool,
-    pub labels: BTreeMap<String, String>,
+    /// Its labels, or that they haven't been heard yet.
+    pub labels: NodeLabels,
     /// This node's local view of when it first saw the member (for the council
     /// selection algorithm's age scoring).
     pub first_seen: Instant,
@@ -533,6 +537,29 @@ mod tests {
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    /// #3454: another node's word that a member is alive carries no labels,
+    /// and that isn't the member having none. Only its own answer, even an
+    /// empty one, settles it, and that answer is published.
+    #[test]
+    fn a_member_known_by_anothers_word_has_unheard_labels_until_it_answers() {
+        let n1 = NodeId::new("n1");
+        let mut table = MembershipTable::new();
+        table.apply_update(&alive_update("n1", 1), now());
+        assert_eq!(table.snapshot()[0].labels, NodeLabels::Unheard);
+
+        let (version, active) = (table.version(), table.active_version());
+        assert!(table.set_labels(&n1, &BTreeMap::new()));
+        assert!(table.version() > version && table.active_version() > active);
+        assert_eq!(table.snapshot()[0].labels, BTreeMap::new().into());
+        assert!(!table.set_labels(&n1, &BTreeMap::new()), "nothing new");
+
+        // Reaped and back, it's unheard again.
+        table.declare_dead(&n1);
+        table.reap_dead();
+        table.apply_update(&alive_update("n1", 2), now());
+        assert_eq!(table.snapshot()[0].labels, NodeLabels::Unheard);
     }
 
     fn alive_update(node: &str, incarnation: u64) -> MembershipUpdate {
@@ -1059,15 +1086,7 @@ mod tests {
 
     /// What a publisher compares: every field a snapshot shows, sorted by
     /// node, as the digest the gossip node used to rebuild per publish.
-    type Shown = Vec<(
-        String,
-        NodeState,
-        u64,
-        bool,
-        bool,
-        SocketAddr,
-        BTreeMap<String, String>,
-    )>;
+    type Shown = Vec<(String, NodeState, u64, bool, bool, SocketAddr, NodeLabels)>;
 
     fn shown(members: Vec<MembershipSnapshot>) -> Shown {
         let mut shown: Shown = members

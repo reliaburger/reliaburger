@@ -21,15 +21,79 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Replicas;
 use crate::config::app::AppSpec;
+use crate::moves::writer_lease::LEASE;
 
-/// The shortest window an app may state: the copy runs every half of it,
-/// and a Btrfs snapshot and incremental send every 30 s is about as often
-/// as a small node should do one.
-pub const MIN_MAX_LOSS: Duration = Duration::from_secs(60);
+/// How much longer than its interval a copy's age gets on a quiet cluster
+/// before the next one is recorded, not counting the send: the standby
+/// starts a due copy on its next placement pass and reports a finished one
+/// on the pass after (every two seconds each), and the report is a Raft
+/// write.
+pub const COPY_POLLS: Duration = Duration::from_secs(5);
+
+/// How long sending one interval's changes may take at the shortest window.
+/// A longer window leaves half of it more.
+pub const COPY_SEND: Duration = Duration::from_secs(15);
+
+/// How long after a home that was also the leader dies the next leader
+/// takes over: what that leader counts the home's silence from, since it
+/// can't know when the last one heard it.
+pub const LEADER_TAKEOVER: Duration = Duration::from_secs(10);
+
+/// The shortest window an app may state: the shortest one a healthy standby
+/// always fits (#3385). A copy starts every half of it, so at the home's
+/// last word the newest one is at most half the window old, plus
+/// [`COPY_POLLS`], [`COPY_SEND`] and [`LEADER_TAKEOVER`]; and the home may
+/// write for a whole [`LEASE`] after that word. So the other half must hold
+/// those four: 5 + 15 + 10 + 60 = 90 s, and the window is twice that, three
+/// minutes.
+pub const MIN_MAX_LOSS: Duration = Duration::from_secs(
+    2 * (COPY_POLLS.as_secs() + COPY_SEND.as_secs() + LEADER_TAKEOVER.as_secs() + LEASE.as_secs()),
+);
 
 /// The longest window an app may state. Past a day, an archive in the
 /// object store says the same thing more cheaply.
 pub const MAX_MAX_LOSS: Duration = Duration::from_secs(24 * 3600);
+
+/// How old a copy may be, at its home's last word, for the leader to fail
+/// over onto it by itself in a window of `max_loss_ms`, in milliseconds:
+/// the window less the writer lease the home may go on writing under.
+pub fn oldest_usable_copy_ms(max_loss_ms: u64) -> u64 {
+    max_loss_ms.saturating_sub(millis(LEASE))
+}
+
+/// The age past which a copy is late: the next one should have replaced it,
+/// and it will soon be too old for the leader to fail over onto
+/// ([`oldest_usable_copy_ms`]). [`LATE_WARNING`] before that age at least,
+/// so an alert is out before the app loses its automatic failover.
+///
+/// A window under five minutes has no room for that: so long before it's too
+/// old, a healthy copy (its interval, [`COPY_POLLS`] and [`COPY_SEND`]) isn't
+/// due to be replaced yet. There a copy is late only once it's too old. A
+/// threshold in between would come too late to warn, and a send a second over
+/// [`COPY_SEND`] would cross it each time, for a copy that's still good.
+pub fn late_copy_ms(max_loss_ms: u64) -> u64 {
+    let interval_ms = max_loss_ms / 2;
+    let too_old_ms = oldest_usable_copy_ms(max_loss_ms);
+    // A long window warns once half the time between the two has gone.
+    let warning_ms = millis(LATE_WARNING).max(too_old_ms.saturating_sub(interval_ms) / 2);
+    let healthy_ms = interval_ms.saturating_add(millis(COPY_POLLS) + millis(COPY_SEND));
+    let warned_ms = too_old_ms.saturating_sub(warning_ms);
+    if warned_ms < healthy_ms {
+        too_old_ms
+    } else {
+        warned_ms
+    }
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// How long before a copy is too old its lateness shows, where the window
+/// has room: `standby_stale` takes up to 70 s to fire (metrics are
+/// collected every 10 s, and a rule fires on its second evaluation, 30 s
+/// apart).
+pub const LATE_WARNING: Duration = Duration::from_secs(70);
 
 /// `[app.x.standby]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,8 +151,9 @@ impl StandbySpec {
         })
     }
 
-    /// How often the home node takes a cut and sends it: half the window,
-    /// so a copy that's one interval late is still inside it.
+    /// How often the home node takes a cut and sends it: half the window.
+    /// The other half is for sending it, and for what the home may write
+    /// after its last word ([`MIN_MAX_LOSS`]).
     pub fn copy_interval(&self) -> Duration {
         self.max_loss.duration() / 2
     }
@@ -107,7 +172,11 @@ pub enum MaxLossError {
     #[error("max_loss {0:?} isn't a duration such as \"5m\", \"90s\" or \"1h\"")]
     Unparseable(String),
     /// It's shorter than [`MIN_MAX_LOSS`].
-    #[error("max_loss {0:?} is shorter than a minute, the shortest window a standby keeps")]
+    #[error(
+        "max_loss {0:?} is shorter than 3m, the shortest window a standby can keep: the copy is \
+         half of it old before the next one starts, and a node cut off from the cluster may go \
+         on writing for a minute before its app is stopped"
+    )]
     TooShort(String),
     /// It's longer than [`MAX_MAX_LOSS`].
     #[error(
@@ -256,18 +325,61 @@ mod tests {
     fn max_loss_out_of_range_or_unreadable_is_refused_with_the_value() {
         for (value, expected) in [
             ("30s", MaxLossError::TooShort("30s".into())),
+            ("2m", MaxLossError::TooShort("2m".into())),
+            ("179s", MaxLossError::TooShort("179s".into())),
             ("2d", MaxLossError::Unparseable("2d".into())),
             ("25h", MaxLossError::TooLong("25h".into())),
             ("soon", MaxLossError::Unparseable("soon".into())),
         ] {
             assert_eq!(value.parse::<MaxLoss>(), Err(expected), "{value}");
         }
-        assert!("1m".parse::<MaxLoss>().is_ok());
+        assert!("3m".parse::<MaxLoss>().is_ok());
         assert!("24h".parse::<MaxLoss>().is_ok());
-        let error = toml::from_str::<AppSpec>(&format!("{DB}[standby]\nmax_loss = '10s'\n"))
+        let error = toml::from_str::<AppSpec>(&format!("{DB}[standby]\nmax_loss = '2m'\n"))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("shorter than a minute"), "{error}");
+        for part in ["\"2m\" is shorter than 3m", "on writing for a minute"] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+    }
+
+    /// #3385: the shortest window is the shortest one whose healthy copy,
+    /// at its oldest, still fits with the lease the home may write under.
+    #[test]
+    fn a_healthy_copy_at_its_oldest_fits_the_shortest_window() {
+        let shortest = StandbySpec {
+            max_loss: MaxLoss::new(MIN_MAX_LOSS).unwrap(),
+            failover: FailoverMode::Auto,
+        };
+        let oldest = shortest.copy_interval() + COPY_POLLS + COPY_SEND + LEADER_TAKEOVER;
+        assert_eq!(
+            u64::try_from(oldest.as_millis()).unwrap(),
+            oldest_usable_copy_ms(shortest.max_loss.as_millis())
+        );
+        assert_eq!(MIN_MAX_LOSS, Duration::from_secs(180));
+    }
+
+    /// #3385: from five minutes up a copy is called late well before it's
+    /// too old to fail over onto, and never while it's as young as a healthy
+    /// one gets. Under five minutes late means too old, so a send a little
+    /// over its time doesn't turn the warning on and off.
+    #[test]
+    fn a_copy_is_late_before_it_is_too_old_and_after_a_healthy_one() {
+        for secs in (180..=1200).chain([3600, 7200, 86_400]) {
+            let window = secs * 1000;
+            let (late, too_old) = (late_copy_ms(window), oldest_usable_copy_ms(window));
+            let healthy = window / 2 + millis(COPY_POLLS + COPY_SEND);
+            assert!(late >= healthy, "{secs}s: {late} against {healthy}");
+            if secs >= 300 {
+                assert!(too_old - late >= millis(LATE_WARNING), "{secs}s");
+            } else {
+                assert_eq!(late, too_old, "{secs}s");
+            }
+        }
+        assert_eq!(late_copy_ms(180_000), 120_000);
+        assert_eq!(late_copy_ms(300_000), 170_000);
+        assert_eq!(late_copy_ms(600_000), 420_000);
+        assert_eq!(late_copy_ms(3_600_000), 2_670_000);
     }
 
     #[test]
@@ -335,7 +447,7 @@ mod tests {
 
     #[test]
     fn display_picks_the_shortest_exact_unit() {
-        for (secs, shown) in [(60, "1m"), (90, "90s"), (3600, "1h"), (5400, "90m")] {
+        for (secs, shown) in [(180, "3m"), (190, "190s"), (3600, "1h"), (5400, "90m")] {
             assert_eq!(
                 MaxLoss::new(Duration::from_secs(secs)).unwrap().to_string(),
                 shown

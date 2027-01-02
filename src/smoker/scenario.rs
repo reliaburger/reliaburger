@@ -135,9 +135,10 @@ pub fn step_to_fault_request(
         "partition" => FaultType::Partition { source_app },
         // Bun refuses it, so a scenario that relies on it is refused here,
         // before its other steps run.
+        // Bandwidth faults are #366.
         "bandwidth" => {
             return Err(RelishError::Scenario(
-                "bandwidth faults are not implemented yet (#366); use a delay step".to_string(),
+                "bandwidth faults are not implemented yet; use a delay step".to_string(),
             ));
         }
         "cpu" => {

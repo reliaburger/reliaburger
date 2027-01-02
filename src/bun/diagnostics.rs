@@ -4,7 +4,7 @@
 //! host filesystem paths. Collection can return degraded evidence alongside
 //! the facts it did observe, rather than hiding a partial failure.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -495,6 +495,26 @@ pub struct LocalDiagnosticSnapshot {
     pub archives_volumes: bool,
 }
 
+/// A volume app's home whose labels the leader hasn't heard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnheardVolumeHome {
+    /// The node.
+    pub node: String,
+    /// Seconds since the leader learned that the node is in the cluster.
+    pub for_secs: u64,
+}
+
+impl UnheardVolumeHome {
+    /// What the app waits for, to follow "waits for" or "waiting for".
+    pub fn describe(&self) -> String {
+        format!(
+            "{}, which holds its volume, to say which labels it has ({} s so far)",
+            self.node, self.for_secs
+        )
+    }
+}
+
 /// Desired service state used to distinguish an intentionally empty service
 /// from a service which lost all of its backends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,6 +543,12 @@ pub struct DesiredAppEvidence {
     /// start it elsewhere on an empty volume (#423). `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_home_away: Option<String>,
+    /// The node holding this app's managed volume when that node is back in
+    /// the cluster, but hasn't told the leader which labels it has, and the
+    /// app requires one. The scheduler waits for the answer rather than take
+    /// the home for one without the label (#3454). `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_home_unheard: Option<UnheardVolumeHome>,
     /// The nodes a council recovery holds the app on (#3309): each starts
     /// it only on a volume it already has, so a home that came back on an
     /// empty disk leaves it unstarted until the operator restores it, or
@@ -556,6 +582,12 @@ pub struct DesiredAppEvidence {
     /// one that needs recovery. Neither copy may be removed while it does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moving_copies: Vec<String>,
+    /// The nodes where a forced drain (`relish drain --force`) holds one of
+    /// the app's replicas stopped on the data in its managed volumes. Such
+    /// a node takes one last snapshot of them, as after a `relish stop`
+    /// (#3367); with another replica left, `volume_homes` doesn't name it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub force_stopped_on: Vec<String>,
     /// The app's current spec failed to roll out on a node (#692): the
     /// leader holds every other node on the previous spec until a different
     /// spec is applied. `None` otherwise.
@@ -797,6 +829,22 @@ pub(crate) async fn read_cpu_limits(instances: &[InstanceStatus]) -> BTreeMap<St
         .await
         .into_iter()
         .flatten()
+        .collect()
+}
+
+/// `evidence` without the apps that have no instance on this node now,
+/// given `present` as `(namespace, app)` pairs (#3369). The metrics store
+/// keeps a deleted app's counters for the whole lookback, and a throttling
+/// finding mustn't name an app that's gone. An app still here keeps every
+/// instance's history, a replaced instance's too, so an episode survives a
+/// restart.
+pub(crate) fn drop_departed_apps(
+    evidence: Vec<CpuThrottleEvidence>,
+    present: &BTreeSet<(String, String)>,
+) -> Vec<CpuThrottleEvidence> {
+    evidence
+        .into_iter()
+        .filter(|item| present.contains(&(item.namespace.clone(), item.app.clone())))
         .collect()
 }
 
@@ -1313,6 +1361,30 @@ mod tests {
         assert_eq!(history[0].periods, 150);
         assert_eq!(history[0].throttled_periods, 35);
         assert_eq!(history[0].cpu_limit_millicores, None);
+    }
+
+    /// #3369: an app with no instance on the node any more (deleted, or
+    /// moved away) leaves its stored counters behind for the lookback;
+    /// they mustn't name it in a throttling finding. An app that still has
+    /// an instance here keeps its history, a replaced instance's too.
+    #[test]
+    fn throttling_of_an_app_no_longer_on_the_node_is_dropped() {
+        let rows = vec![
+            row(100, "process_cpu_periods_total", "web-0", 7, 500.0),
+            row(110, "process_cpu_periods_total", "web-0", 7, 600.0),
+            row(100, "process_cpu_periods_total", "web-1", 8, 500.0),
+            row(110, "process_cpu_periods_total", "web-1", 8, 600.0),
+        ];
+        let history = cpu_throttle_history(&rows, 600, &BTreeMap::new());
+        assert_eq!(history.len(), 2);
+
+        let present = BTreeSet::from([("shop".to_string(), "web".to_string())]);
+        let kept = drop_departed_apps(history.clone(), &present);
+        assert_eq!(kept.len(), 2, "both instances of a present app stay");
+
+        let elsewhere = BTreeSet::from([("default".to_string(), "web".to_string())]);
+        assert!(drop_departed_apps(history.clone(), &elsewhere).is_empty());
+        assert!(drop_departed_apps(history, &BTreeSet::new()).is_empty());
     }
 
     #[test]

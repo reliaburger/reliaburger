@@ -33,6 +33,10 @@ pub const CAPABILITY_SCHEMA_VERSION: u32 = 3;
 pub const CAPABILITY_TTL_MILLIS: u64 = 15_000;
 /// Shared ceiling for an authenticated cluster-wide collection.
 pub const CLUSTER_COLLECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a node waits for its own Buildah to answer. Well inside
+/// [`CLUSTER_COLLECTION_TIMEOUT`], so a Buildah that hangs doesn't cost the
+/// node's whole report.
+pub const BUILDAH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const MAX_CAPABILITY_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Capability facts only the node's startup path knows.
@@ -145,6 +149,9 @@ pub struct CapabilityObservations {
     /// A fresh node-pressure probe: `Ok` when a helper can run now, or why
     /// not. `None` falls back to the startup result.
     pub node_pressure: Option<Result<(), String>>,
+    /// Whether Buildah answers on this node. `None` when it didn't say in
+    /// time.
+    pub buildah: Option<bool>,
 }
 
 /// Whether fresh evidence proves a capability usable or unusable.
@@ -260,6 +267,10 @@ pub struct ClusterCapabilities {
     pub firewall: bool,
     pub identity: bool,
     pub process_workloads: bool,
+    /// Whether this node can build images: `buildah --version` succeeds.
+    /// `None` when it didn't answer in time (#3442).
+    #[serde(default)]
+    pub buildah: Option<bool>,
     /// Permissions and limits the server will enforce for diagnostics.
     pub test_policy: crate::testkit::safety::ClusterTestPolicy,
 }
@@ -456,6 +467,7 @@ impl ClusterCapabilities {
             firewall: statics.firewall,
             identity: statics.identity,
             process_workloads: statics.process_workloads,
+            buildah: observations.buildah,
             test_policy: statics.test_policy.clone(),
         };
         let node_pressure = observations

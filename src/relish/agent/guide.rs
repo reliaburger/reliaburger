@@ -66,6 +66,11 @@ pub const SKILL_DESCRIPTION_MAX: usize = 1024;
 const SKILL_TRIGGER: &str = "Use when operating, debugging or upgrading a Reliaburger cluster, \
 or when you suspect a bug in Reliaburger itself.";
 
+/// What Reliaburger is, for a model that has never heard of it. The
+/// chapter's summary says more, but a client sends this on every turn of
+/// every session, whatever the session is about (#3380).
+const SKILL_ABOUT: &str = "Reliaburger is a container orchestrator, run with the `relish` CLI.";
+
 /// Where to start and when to stop. It ends the skill's description, which
 /// a model has in front of it on every turn; in the agent benchmark (#1679)
 /// no model loaded the skill's body (#2828).
@@ -145,7 +150,7 @@ pub const MCP_DESCRIPTION_MAX: usize = 100;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Region {
     /// One paragraph saying what Reliaburger and `relish agent` are: the
-    /// `llms.txt` blockquote, the skill's and the plugin's description.
+    /// `llms.txt` blockquote and the plugin's description.
     Summary,
     /// The rules an operating agent follows, short enough for a skill.
     Brief,
@@ -193,9 +198,6 @@ pub enum GuideError {
         start: String,
         end: String,
     },
-    /// The chapter's summary makes the skill's description too long.
-    #[error("the skill description is {length} characters; the limit is {limit}", limit = SKILL_DESCRIPTION_MAX)]
-    SkillDescriptionTooLong { length: usize },
 }
 
 /// Byte offsets of a region's body: just after its start marker's line and
@@ -300,38 +302,33 @@ pub fn command_table(commands: &[CommandSummary]) -> String {
     table
 }
 
-/// The commands as the skill lists them: one row per `relish agent`
-/// command, with a group's subcommands named in its row. An agent carries
-/// the skill on every turn once it's loaded, so it says only enough to pick
-/// a command; the chapter's table, which `relish agent guide` prints, has a
-/// row for each subcommand.
-pub fn skill_command_table(agent: &Command) -> String {
-    let visible = |command: &Command| !command.is_hide_set() && command.get_name() != "help";
-    let mut table = String::from("| Command | What it does |\n|---|---|\n");
-    for sub in agent.get_subcommands().filter(|sub| visible(sub)) {
-        let children: Vec<String> = sub
-            .get_subcommands()
-            .filter(|child| visible(child))
-            .map(|child| format!("`{}`", child.get_name()))
-            .collect();
-        let command = match children.split_first() {
-            None => format!("`relish agent {}`", sub.get_name()),
-            Some((first, rest)) => {
-                let first = first.trim_matches('`');
-                let mut cell = format!("`relish agent {} {first}`", sub.get_name());
-                for child in rest {
-                    let _ = write!(cell, ", {child}");
-                }
-                cell
+/// The commands as the skill names them, in one sentence's worth of text: a
+/// group's subcommands are joined with `|`. An agent carries the skill on
+/// every turn once it's loaded, so it only names them (#3380). What each does is in
+/// `relish agent --help` and in the chapter's table, which `relish agent
+/// guide` prints, and both cost only when they're read.
+pub fn skill_command_list(agent: &Command) -> String {
+    let visible = |command: &&Command| !command.is_hide_set() && command.get_name() != "help";
+    agent
+        .get_subcommands()
+        .filter(visible)
+        .map(|sub| {
+            let children: Vec<&str> = sub
+                .get_subcommands()
+                .filter(visible)
+                .map(Command::get_name)
+                .collect();
+            if sub.get_name() == "setup" {
+                // Easy to take for `relish setup`, which makes a cluster.
+                "`setup` (wires Reliaburger into this machine's agents, not a cluster)".to_string()
+            } else if children.is_empty() {
+                format!("`{}`", sub.get_name())
+            } else {
+                format!("`{} {}`", sub.get_name(), children.join("|"))
             }
-        };
-        let about = sub
-            .get_about()
-            .map(|about| one_line(&about.to_string()))
-            .unwrap_or_default();
-        let _ = writeln!(table, "| {command} | {} |", about.replace('|', "\\|"));
-    }
-    table
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Whether `line` is one of the comments that steer generation or the doc
@@ -958,7 +955,7 @@ pub fn generate(inputs: &Inputs<'_>, agent: &Command) -> Result<Vec<Artefact>, G
     let rules = region(paths::CHAPTER, &chapter, Region::Rules)?.to_string();
     let (title, _) = sections(&chapter);
     let page = manual_links_absolute(&without_markers(&chapter), inputs.version);
-    let skill = skill_md(&summary, &brief, &skill_command_table(agent))?;
+    let skill = skill_md(&brief, &skill_command_list(agent));
 
     let agents_md = replace_region(
         paths::AGENTS_MD,
@@ -990,7 +987,7 @@ pub fn generate(inputs: &Inputs<'_>, agent: &Command) -> Result<Vec<Artefact>, G
         },
         Artefact {
             path: paths::SKILL_INDEX,
-            contents: skill_index_json(&skill_description(&summary)?, &skill),
+            contents: skill_index_json(&skill_description(), &skill),
         },
         Artefact {
             path: paths::SITE_SKILL,
@@ -1347,26 +1344,22 @@ fn agents_html(title: &str, summary: &str, page: &str, version: &str) -> String 
     )
 }
 
-fn skill_description(summary: &str) -> Result<String, GuideError> {
-    let description = format!("{SKILL_TRIGGER} {summary} {SKILL_START}");
-    let length = description.chars().count();
-    if length > SKILL_DESCRIPTION_MAX {
-        return Err(GuideError::SkillDescriptionTooLong { length });
-    }
-    Ok(description)
+fn skill_description() -> String {
+    format!("{SKILL_TRIGGER} {SKILL_ABOUT} {SKILL_START}")
 }
 
-fn skill_md(summary: &str, brief: &str, table: &str) -> Result<String, GuideError> {
+fn skill_md(brief: &str, commands: &str) -> String {
     // A JSON string is a valid YAML double-quoted scalar, which survives the
-    // colons and backticks in the summary.
-    let description = serde_json::Value::String(skill_description(summary)?).to_string();
-    Ok(format!(
+    // colons and backticks in the description.
+    let description = serde_json::Value::String(skill_description()).to_string();
+    format!(
         "---\nname: {SKILL_NAME}\ndescription: {description}\nlicense: {LICENSE}\n---\n\n\
-         {note}\n\n# Reliaburger\n\n{brief}\n\n## Commands\n\n{table}\n\
-         `relish agent guide --section COMMAND` explains one, and `relish agent schema \
-         COMMAND` gives the shape of its answer.\n",
+         {note}\n\n# Reliaburger\n\n{brief}\n\n## Commands\n\n\
+         `relish agent` has {commands}.\n\n\
+         `relish agent --help` says what each does, `relish agent guide --section COMMAND` \
+         explains one, and `relish agent schema COMMAND` gives the shape of its answer.\n",
         note = generated_note(),
-    ))
+    )
 }
 
 fn pretty_json(value: &serde_json::Value) -> String {
@@ -1791,7 +1784,10 @@ Intro paragraph.\n\n## In brief\n\n\
                 // check them.
                 continue;
             }
-            if artefact.path.ends_with(".json") {
+            if artefact.path == paths::SKILL_INDEX {
+                // It carries the skill's own, shorter description.
+                assert!(artefact.contents.contains(SKILL_ABOUT));
+            } else if artefact.path.ends_with(".json") {
                 assert!(
                     artefact
                         .contents
@@ -1885,15 +1881,6 @@ Intro paragraph.\n\n## In brief\n\n\
         ] {
             assert!(stale.contains(&path), "{path} isn't stale: {stale:?}");
         }
-    }
-
-    #[test]
-    fn a_skill_description_over_the_limit_is_refused() {
-        let long = "word ".repeat(250);
-        assert!(matches!(
-            skill_description(&long),
-            Err(GuideError::SkillDescriptionTooLong { .. })
-        ));
     }
 
     #[test]
@@ -2588,31 +2575,28 @@ Intro paragraph.\n\n## In brief\n\n\
         assert!(install < html.find("id=\"in-brief\"").unwrap());
     }
 
-    /// The skill lists one row per command, a group's subcommands in its
-    /// row, so it costs an agent less on every turn than the chapter's
-    /// table, and still names every command.
+    /// The skill only names the commands, so it costs an agent less on every
+    /// turn than the chapter's table, but it names every one of them and
+    /// says where to read what they do.
     #[test]
-    fn the_skills_table_has_a_row_per_command_and_names_every_subcommand() {
+    fn the_skill_names_every_command_and_where_each_is_explained() {
         let agent = super::super::agent_command();
-        let compact = skill_command_table(&agent);
-        let full = command_table(&commands(&agent));
-        assert!(compact.len() < full.len() * 3 / 4, "{compact}");
-        let rows = compact.lines().count() - 2;
-        let top = agent
-            .get_subcommands()
-            .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
-            .count();
-        assert_eq!(rows, top, "{compact}");
-        assert!(compact.contains("| `relish agent spec` | "), "{compact}");
+        let list = skill_command_list(&agent);
+        assert!(list.starts_with("`guide`, `version`, "), "{list}");
         assert!(
-            compact
-                .contains("| `relish agent source version`, `tree`, `grep`, `show`, `extract` |"),
-            "{compact}"
+            list.contains("`source version|tree|grep|show|extract`"),
+            "{list}"
         );
         for summary in commands(&agent) {
             let last = summary.command.rsplit(' ').next().unwrap();
-            assert!(compact.contains(last), "{} is missing", summary.command);
+            assert!(
+                list.split(|c: char| !(c.is_alphanumeric() || c == '-'))
+                    .any(|word| word == last),
+                "{} is missing: {list}",
+                summary.command
+            );
         }
+        assert!(artefact(paths::SKILL).contains("`relish agent --help` says what each does"));
     }
 
     #[test]

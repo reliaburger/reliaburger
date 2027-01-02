@@ -565,6 +565,27 @@ app on its old home, and the node that council promoted is still running
 it, under a lease the restored state knows nothing about. Grant the old
 home a lease at once and there are two writers for up to a minute.
 
+The count of how long gossip has called a home dead works the same way, and
+we got its reset wrong at first. Each round starts by asking the followers to
+confirm that this node leads. Any "no" cleared the count, and followers that
+merely answer late are a "no" too, so one slow round made the leader wait its
+two minutes again (#3440). The question to ask is whether this node may have
+stopped leading in between, and Raft already answers it: nobody loses the lead
+and wins it back in the same term. So `HomeWatch::begin_round` clears the
+counts when the term changes. A round whose proof fails still
+decides nothing, but it does look at gossip, so a home that came back
+meanwhile starts from zero if it dies again.
+
+The term alone isn't enough, as a review of that fix showed. Put the home and
+its standby on one power strip, and the leader elsewhere. When the strip loses
+power for three minutes, nobody is left to stand for election, so the term
+stays the same while the leader counts well past its two minutes. Power comes
+back, the standby boots a few seconds before the home, and the leader has its
+quorum again: it would fail over at once, and throw away writes that were
+about to come back with the home. So a leader whose last proof is more than 30
+seconds old (`PROOF_GAP`) counts from zero again. It couldn't have failed
+anything over in that time anyway.
+
 The fix is the same wait a failover makes. Every recovery records itself
 in the restored state, in `enter_recovery_epoch`, which both recovery paths
 already call:
@@ -929,7 +950,9 @@ cluster couldn't meet it, and decided against it. Downtime depends on things
 we don't control (how long the image takes to pull onto the standby, how long
 PostgreSQL takes to replay its WAL), and a promise a slow disk can break is
 worse than no promise. So the app states what it can afford to lose, the
-copy runs every half of that, and `relish inspect` will *compute* the
+copy runs every half of that (why half, and why the number can't be under
+three minutes, is [arithmetic we got wrong once](#one-number-not-one-number-and-a-minute)),
+and `relish inspect` will *compute* the
 downtime bound and show it, without promising it.
 
 The window is a newtype, `MaxLoss(Duration)`, and it parses itself:
@@ -942,7 +965,7 @@ pub struct MaxLoss(Duration);
 
 Chapter 18 met `try_from = "String"` with `StopSignal`: serde reads the
 value as a `String` and hands it to our `TryFrom<String>`, which here parses
-`"5m"` and checks it's between a minute and a day. So a config with
+`"5m"` and checks it's between three minutes and a day. So a config with
 `max_loss = "10s"` fails to *parse*, with the field's line, and no `AppSpec`
 ever holds a window we can't keep. Once the type exists, its rules can't be
 skipped.
@@ -986,8 +1009,8 @@ pub enum StandbyPhase {
 ```
 
 The plan had four states: seeding, current, *stale* and lost. Only three are
-stored. A stale standby is a current one whose cut has grown older than
-`max_loss`, and nothing happens in the cluster to make it so; time just
+stored. A stale standby is a current one whose cut has grown too old, or
+nearly, for the leader to fail over onto by itself, and nothing happens in the cluster to make it so; time just
 passes. If the leader wrote "stale" into Raft, every reader would see the
 verdict as of the last write, and there'd be a window where the record said
 current and the clock said stale. So `StandbyRecord::state(now, max_loss)`
@@ -1138,7 +1161,8 @@ the stream back into a snapshot. That's the whole transport: the first copy
 (the **seed**) is a full send, and every copy after it is an increment
 against the last cut both sides hold.
 
-So the loop, from the standby's side, every half of `max_loss`:
+So the loop, from the standby's side, every half of `max_loss`, counted from
+when it last asked:
 
 1. Ask the home for a cut. The home snapshots each of the app's volumes
    under one name, `g{generation}-{sequence}` (the next number in its generation: cuts
@@ -1316,7 +1340,7 @@ The second flaw: there was only one series, the age of a recorded copy. A
 standby being re-seeded on a new node, or lost altogether, has no recorded
 copy, so the series vanished, and a firing `standby_stale` alert resolved
 itself just as things got worse. Now each phase writes its own series:
-`reliaburger_standby_copy_age_ratio` with a copy (`standby_stale` past 1),
+`reliaburger_standby_copy_late_ratio` with a copy (`standby_stale` past 1),
 `reliaburger_standby_seeding_ratio` while a first copy is on its way, over
 the window plus an hour (`standby_seeding_slow` past 1), and
 `reliaburger_standby_lost` at 1 while no node can hold one
@@ -1324,6 +1348,47 @@ the window plus an hour (`standby_seeding_slow` past 1), and
 whole volume, and holding it to the window alone would flag every large
 one. `relish wtf` uses the same deadline for `standby-seeding-slow`, so the
 two never disagree about what's slow.
+
+The exit tests of 0.4.2 found the opposite flaw: an alert that wouldn't
+stop ([#3364](https://github.com/reliaburger/reliaburger/issues/3364)).
+After a home was cut off and its apps failed over, `relish wtf` went on
+reporting `standby_stale` for both of them for five to ten minutes, while
+`relish inspect` showed copies a few seconds old. Both were right about
+different things. `inspect` reads the leader's record of the new home's
+standby. The alert was on the *old* home: cut off, it had gone on writing a
+ratio that grew past 1, which is the point of computing the age as it's
+read. Back on the network, the leader told it it was no longer the home, so
+it stopped writing the series. But the alert evaluator doesn't resolve a
+firing alert just because its series goes quiet: one missed collection
+shouldn't resolve an alert, so it waits ten evaluations with no reading,
+five minutes at the default 30 seconds (#2387), and the last stale sample
+still counts as a reading for 90 seconds before that.
+
+The fix is in the gauge, not the evaluator. `samples_after` remembers which
+alerted series it wrote last time, and for each one it no longer writes,
+it writes a single 0. The evaluator sees an in-range reading from that same
+series and resolves the alert at its next evaluation, and the series then
+ends as before. It applies to every series a rule reads, so a standby that
+goes from current to seeding ends its age ratio the same way. The age in
+seconds, which no rule reads, just stops: a 0 there would read as a copy
+taken this instant.
+
+The review of that fix asked what a restart does to it. Bun saves its
+firing alerts and restores them when it starts (#2478), so a resolve isn't
+lost while it's down. A former home restarted after the failover comes
+back with `standby_stale` firing and an empty record of what it wrote, so
+there's no series to end, and the alert lingers its ten evaluations again.
+`AlertEvaluator::firing_series` gives each firing alert's series (its
+rule's metric with its labels), and Bun hands them to
+`gauge::remember_written` at startup. The second review caught a trap in
+the first version of that: a restarted node doesn't know which apps it's
+the home of until it hears the leader, so on its first tick it wrote
+nothing, and a node that *was* still the home, with a copy that really was
+stale, ended its own alert: a false all-clear, re-fired a minute later with
+a new start time, and none at all if the leader stayed out of reach. So the
+remembered series wait in a separate map until the first `record` for the
+node, the moment the leader has said what it's the home of, and only then
+does the tick end the ones it doesn't write.
 
 `relish wtf` gains a finding that isn't about standbys at all, but about
 apps without one. The whitepaper has promised since 0.1.0 that a volume app
@@ -1375,6 +1440,22 @@ without sleeping. It uses `Instant`, the monotonic clock, for the same
 reason the copy schedule does: a wall clock that jumps shouldn't decide
 when data is deleted.
 
+The sweep had a door that only orders opened. To spare the agent a question
+on nodes that never touch a standby, the worker did nothing until some
+order named it, and it remembered that in memory (`had_orders`). The Wyse
+exit test found the hole
+([#3368](https://github.com/reliaburger/reliaburger/issues/3368)): a former
+standby that comes back from a power cut after the standby has moved is in
+no order, so it never swept the copies it still held. Now a node that has
+had no order since it started looks once on disk (`look_on_disk`), and
+any cut it finds there, on either side, counts as work.
+`a_former_standby_that_restarted_with_no_orders_still_sweeps_its_copy` is
+that node: no orders, a received copy on disk, a leader that has released
+it, and the copy gone once the grace has passed. The grace itself is still
+counted in memory, so a restart starts its ten minutes again: a node that
+restarts every few minutes never deletes, which errs on the side of keeping
+data.
+
 Review also asked a question we hadn't: when a standby-protected app's
 home dies, can the scheduler start the app somewhere else with an empty
 volume, so that the standby re-seeds from nothing and prunes the last good
@@ -1410,7 +1491,7 @@ increment. Two methods read the new field: `settled()`, true once the
 current generation's standby holds a whole cut, which is what the
 placement poll's `unsettled` list is now made of; and `usable_cut()`, the
 copy a failover could start from, which no longer goes blank while a new
-standby seeds. The guard, `new_volume_elsewhere`, is now "the replica is on
+standby seeds. The guard, `new_volume_elsewhere`, became "the replica is on
 another node at no later epoch, and some node holds a whole cut", and
 `place::next` checks it before anything else, since every other rule
 assumes the replica's volume is the one the record copies.
@@ -1443,6 +1524,125 @@ a cut that leaves out a volume the last whole one has is refused outright,
 unless the app no longer declares it: a cut that's missing half a database
 isn't a copy of it.
 
+### Advice is code too
+
+Everything above keeps a good copy. Then a power-cut test pulled the plug on
+an app's node, and `relish wtf` told us to throw the copy away. The standby
+held data under three minutes old, and the top finding said to write the node
+off, which "lets the app start on another node with an empty volume". The
+right command was there too, in a warning two findings further down
+([#3452](https://github.com/reliaburger/reliaburger/issues/3452)).
+
+Four findings gave that advice, each written before standbys existed, and each
+fine on its own. So we didn't fix four sentences. The words now come from one
+module, `standby/advice.rs`, whose main function returns an enum:
+
+```rust
+pub enum WayOut {
+    /// The leader fails it over by itself: wait.
+    ByItself(String),
+    /// A person can fail it over.
+    ByHand(String),
+    /// Nothing can be failed over now; the words say why.
+    None(String),
+}
+```
+
+Each variant carries its own sentence, and a finding that `match`es on it has
+to say what it does in all three cases, or it doesn't compile. In C or Go
+you'd return a string and a flag, and trust every caller to read the flag.
+
+Which variant it is isn't decided there. The leader already knows whether it
+will fail the app over, and the council already knows whether it would accept
+a failover by hand, so the evidence carries both answers (`withheld` and
+`no_failover`, from `failover::withheld_all` and `failover::manual`). A second
+rule in the CLI would have been shorter, and wrong the first time either
+changed.
+
+The same run showed two sums for one copy: one finding said the failover
+would lose 3m 39s, another 6m 56s. A node that's off writes nothing, so a
+copy's age stops mattering when the node was last heard from. The leader
+counted that way and `standby-stale` counted to now. The evidence now carries
+the leader's age and the leader's sum, and every line prints those.
+
+### Remember it while you can still tell
+
+`new_volume_elsewhere` had a hole. It worked the answer out each time, from
+"another node, at no later epoch". Every move raises the replica's epoch, even
+one you cancel, and from then on the answer was no. The leader gave the app a
+new standby, and ten minutes later the only copy of the old volume was gone
+([#3453](https://github.com/reliaburger/reliaburger/issues/3453)). For one
+release our advice said so: take the files out before you move the app. A
+warning isn't a guard, so now the council keeps the copy.
+
+The epoch can tell a fresh start from a move only at the moment the replica is
+placed. So that's when the council asks, and it stores what it hears:
+
+```rust
+pub fn note_placement(
+    &mut self,
+    app: &AppId,
+    home: &NodeId,
+    epoch: u64,
+    moves: &Moves,
+) {
+    if let Some(record) = self.records.get_mut(app)
+        && record.new_volume_on.is_none()
+        && record.starts_afresh(home, epoch, moves)
+    {
+        record.new_volume_on = Some(home.clone());
+    }
+}
+```
+
+The three conditions joined with `&&`, one of them a pattern, are a *let
+chain*: `record` is bound by the first and used by the others, and the body
+runs only if all three hold. In Go you'd nest two `if`s.
+
+`starts_afresh` needs the moves because "no later epoch" was too simple, as a
+reviewer found. Retire a node while a move is taking its app away, and the
+app's placement goes first. The leader then sees that the move has nowhere to
+start from and cancels it, and a cancelled move raises the epoch too. The app
+starts empty on another node at epoch 1, with the record still at epoch 0, and
+our first version took that for a move that had brought the data along. So now
+it looks for the move itself: the last one since the record's epoch that
+wasn't cancelled. And that move must have gone to the node the app is starting
+on. Restore a stopped app onto one node, write that node off too, and the app
+starts empty on a third, with a finished move on record that says nothing about
+the disk it's on now.
+
+The council forgets all but the last 50 finished moves, so sometimes there's
+no record to find, and it has to guess. A failover already had that question,
+and there a forgotten move proves nothing, so the copy isn't used. Here the
+careful answer is the opposite one: it keeps the copy
+([#3473](https://github.com/reliaburger/reliaburger/issues/3473)). Guess wrong
+that way and an app runs without a standby until someone reads `relish wtf`.
+Guess wrong the other way and the last copy of somebody's database is gone.
+
+The state machine calls it in the one function that writes a placement, so
+every replica of the council applies the same entry and stores the same
+answer, and a snapshot carries it. There's no way to clear the field. It goes
+with the record, when you drop `[standby]` or delete the app, and not before.
+
+Should it clear itself when the app goes back to its old home? It looks safe,
+and our first draft did it. But a node that lost its disk comes back under the
+same name with an empty volume, and the council can't see the difference. So
+the copy stays, and `relish wtf` says only what we know: the app runs there
+again, and nothing has copied its volume since.
+
+Going back home opened another door. The record's home and the app's home
+agree again, so `relish volumes failover` would have taken the old copy and
+thrown away everything written since. We drew up a second flag for that, to
+accept the loss by name. It came to 140 lines for something nobody had asked
+for. Refusing took one condition in `usable_for`, the function every failover
+asks for its cut, so the leader, the council, the CLI and the resilience
+assessment all stopped counting the old copy at once. If you want that data,
+copy the files out.
+
+One way to lose the copy is left, and it's yours to choose: retiring the node
+that holds it. The answer to `relish decommission-node` then names each app
+whose old volume went with it.
+
 ### What the tests check
 
 - `a_stale_or_lost_standby_is_a_warning_and_a_current_one_is_ok` and
@@ -1452,7 +1652,17 @@ isn't a copy of it.
   line, and `a_stale_or_lost_standby_is_a_note_and_a_current_one_is_not`
   the note under `relish apps`.
 - `standby_stale_fires_past_the_window_and_clears_after_a_new_copy` runs
-  the alert rule against a ratio that crosses 1 and comes back.
+  the alert rule against a ratio that crosses 1 and comes back, and
+  `the_stale_rule_fires_on_a_late_copy_without_a_hold` pins which ratio, and
+  that it doesn't wait.
+- `a_series_the_home_stops_writing_ends_on_zero_once` and
+  `the_old_homes_stale_alert_resolves_once_it_isnt_the_home` are #3364's: a
+  series the home stops writing ends on one 0, and the old home's firing
+  `standby_stale` resolves at the next evaluation, not five minutes later;
+  `a_restored_standby_alert_ends_on_zero_when_its_series_isnt_written`
+  does the same after a restart, and
+  `a_restored_standby_alert_on_a_node_still_the_home_keeps_firing` checks
+  the trap above stays shut.
 - `the_leader_refuses_a_standby_by_what_the_nodes_report` applies a standby
   app through a real leader's API, once with no Btrfs node and once with one.
 - `copies_stay_until_another_node_holds_a_recorded_whole_cut` checks what
@@ -1855,6 +2065,126 @@ never answers, and the lapse still arrives within a second), and
 `runc_lease_revoked_as_the_container_started_stops_it`, which clears the
 book under a running container and checks the second read stops it.
 
+### What the second read mustn't mistake for a revoke
+
+The review of that fix (#3359) found the second read too eager. It asked
+the book the same question the start did, `start_lease`, and that refuses a
+replica the last placement poll didn't place. A poll can leave a replica out
+for one pass while the leader still grants it: the move guard strips a
+replica from the poll's answer when it can't switch a moved volume in, and
+it checked a moved volume again on every pass, even one it had made live an
+hour earlier. One failed check, and a fresh start the leader still granted
+was killed, waited out its retry, and started again on the next pass.
+
+There were two fixes, one at each end. At the source, the guard no longer
+strips a replica whose moved copy it has already made live in this Bun's
+life: the copy is live, and a check that fails later doesn't make it less
+so. Leaving the replica out did more harm than the lease: with the app's
+only replica gone from the answer, the reconciler retired it. The guard
+remembers what it made live in memory only, so a restarted Bun checks
+again, and a check that keeps failing there still leaves the replica out
+and retires it. Making that memory durable without ever calling an empty
+copy live is its own job
+([#3398](https://github.com/reliaburger/reliaburger/issues/3398)).
+
+At the other end, the second read asks a different question. `start_lease`
+asks "may this replica start here now?", and needs the replica placed.
+The new `confirm_lease` asks "has anything ended the lease this start is
+running under?":
+
+```rust
+pub fn confirm_lease(&self, replica: &Replica, now_ns: u64)
+    -> Result<WriterLease, StartRefusal> {
+    let entries = self.entries();
+    let entry = entries
+        .get(replica)
+        .ok_or_else(|| StartRefusal::NotPlaced(replica.clone()))?;
+    Self::lease_of(replica, entry, now_ns)
+}
+```
+
+It differs from `start_lease` by one missing `.filter(|entry|
+entry.placed)`. The reason that's sound is in how the book treats an
+unplaced entry. Any refusal drops the entry's lease, and any answer that
+names a replica while it's unplaced removes the entry. So an unplaced entry
+that still holds a lease has heard nothing from the leader since its last
+grant: no revoke has passed it by. And the lease still runs out on its own
+clock, enforced by the owner, as every lease does.
+
+It's conservative, though, not exact. If a renewal answer lands while the
+replica is left out, even a grant, the book drops the unplaced entry, and
+the next poll places it again with no lease. The second read then refuses,
+and the start is killed and retried. We could keep a granted entry across
+that answer, but it would mean an unplaced replica renewing for as long as
+the leader grants it. A kill that the retry undoes is cheaper than that
+second rule.
+
+The process runtime had no second read at all. `ProcessControl::start_leased`
+read its lease from the book, launched the owner, and returned. Now it does
+what the runc start does, with `confirm_book_lease`: if the book no longer
+holds the lease, it asks the owner to revoke it, and the start fails with
+`its writer lease ended as it started`. The launch runs in a blocking
+closure through `spawn_blocking`, which returns the record. It now returns a
+tuple, `(record, from_book)`, because only a start that took its lease from
+the book has anything to check: a caller that passes a lease in, as runc's
+launcher does, makes its own check. A tuple is the simplest way to bring
+two values out of a closure in Rust, and the `let (record, from_book) = ...`
+pattern unpacks it in one line, as a Go function's two return values would.
+
+The test for the race holds the owner at its launch. The grill's owner
+executable is a shell script that touches a file and waits for a second
+file before it `exec`s `bun`. By the time the first file appears, the start
+has read its lease. The test revokes the lease in the book, then releases
+the script: `a_lease_revoked_while_its_owner_launches_stops_the_workload_and_fails_the_start`
+checks the start fails and the workload stops within seconds, and
+`a_pass_that_leaves_the_replica_out_while_its_owner_launches_ends_nothing`
+takes the replica out of the placement in the same gap and checks the start
+goes on. Without the second read, the first test's start succeeded.
+
+The review's third point we kept as it is, with a test to pin why. A grant
+that arrives past its own stop moment, more than 50 seconds after its
+renewal was sent, records a lapse, and the next such grant records another.
+A slow leader can't cause that, because a renewal request gives up after
+2 seconds. Only a Bun that stalled between send and answer (a frozen process
+or VM) sees one, and then the note is true: that lease had run out before it
+arrived. `a_renewal_gives_up_long_before_its_grant_could_arrive_lapsed`
+fails if anyone lengthens the request's timeout towards the lease.
+
+### A wait that renews itself
+
+A restore on the operator's word that the home is off waits out the home's
+writer lease, and notes the wait's end on the move record
+(`MoveChange::WriterLeaseWait`) for `relish move status`. The leader noted
+it again whenever the end moved more than 5 seconds. A home that's only cut
+off from the operator, not from the council, keeps renewing, and each
+renewal pushes the end out by 10 seconds. That was one Raft entry per
+renewal, about 60 before the ten-minute deadline cancelled the restore
+(#3335).
+
+The fix uses a fact the plan already had: `LeaseCount::renewed`, which says
+this leader has granted the home a lease since it took over. For a renewing
+home, the wait is noted again only once the noted end has passed:
+
+```rust
+noted.is_none_or(|noted| {
+    until_unix_ms > noted.saturating_add(LEASE_NOTE_SLACK_MS)
+        && (!count.renewed || context.now_unix_ms >= noted)
+})
+```
+
+That's about one entry per 80 seconds, seven or eight before the cancel.
+The cost is a status that can show an end up to a minute early, for a wait
+that has no real end anyway while the home keeps renewing. A wait that
+lengthens for another reason, a new leader counting from its own takeover,
+is still noted at once. Raising the slack to one renewal period, the
+issue's first suggestion, wouldn't have done it: the end moves on with
+every renewal, so any fixed slack only divides the 60 entries by a
+constant. `a_renewing_homes_wait_is_noted_about_once_a_lease_not_once_a_renewal`
+replays ten minutes of leader rounds against a home renewing every 10
+seconds and counts the notes; before the fix it counted 60. The slow
+cluster test that drives a real leader through the same ten minutes counts
+them too.
+
 ### By hand
 
 `relish volumes failover db --yes` is the same `commit`, with the
@@ -1886,11 +2216,10 @@ lose. A standby that was dead for a week and came back for a minute could
 be failed over onto, losing a week. So the leader now asks, in
 `standby::failover::withheld`, how old the copy was when the home was last
 heard from (now minus the home's silence, on the leader's own clock) and
-leaves anything past `max_loss` plus a minute to the operator. The minute
-is the slack the copy's own plumbing needs: a cut is recorded only after
-the standby has received and reported it, seconds to half a minute after
-it was taken, and the leader hears from the home only every ten seconds.
-It also leaves a cordoned home alone: a node someone is draining, or an OS
+leaves anything too old to the operator. We gave it a minute of slack past
+`max_loss`, for the time a copy takes to arrive and be recorded, and that
+minute was a mistake we shipped
+([below](#one-number-not-one-number-and-a-minute)). It also leaves a cordoned home alone: a node someone is draining, or an OS
 rollout is rebooting, is planned downtime, and failing over would trade a
 known wait for up to `max_loss` of lost writes.
 
@@ -1920,9 +2249,8 @@ minutes the leader waits before calling the home dead. Nothing is written
 in those two minutes, so any app with a window under about three and a half
 minutes would have every failover flagged as breaking its promise. The loss
 is now measured from the cut to the home's last contact with the leader,
-both on the leader's clock, plus the 55 seconds a home cut off at that
-moment could still write under its last lease before its owner killed the
-app (`FailoverFacts::loss_bound_ms`): a bound, so the timeline says "up to".
+both on the leader's clock, plus the lease a home cut off at that moment
+could still write under (`FailoverFacts::loss_bound_ms`): a bound, so the timeline says "up to".
 The age at activation stays only for display.
 
 A re-check found three more. A home gossip had forgotten (it reaps a dead
@@ -1934,6 +2262,276 @@ is refused by hand as well as automatically. And deleting an app now forgets
 its moves, failover included: the failover's order used to outlive it, so a
 new app of the same name landing on the failover's target would have been
 handed the old app's copy as its volume.
+
+### What the exit test found
+
+The 0.4.2 exit test cut the power of a home that was also the leader. Seconds
+later the new leader logged that the app "won't fail over by itself" because
+the standby's node "hasn't said it can stop the app", and told the operator
+to run `relish volumes failover` once they knew the home was off. Two
+minutes later it failed the app over by itself, as it should have
+([#3363](https://github.com/reliaburger/reliaburger/issues/3363)).
+
+It's the same mistake the standby's placement made (["Where the standby
+goes"](#where-the-standby-goes)), one layer up. A new leader hears each
+node's capability report afresh, and the aggregator drops every report from
+an earlier leadership epoch, so for the first few seconds of a term every
+node's `writer_lease` answer is missing. The failover loop already had it as
+an `Option<bool>`, but `withheld_all` checked `target_fences != Some(true)`,
+which folds `None` into `Some(false)`. The check now matches all three:
+
+```rust
+match target_fences {
+    Some(true) => {}
+    Some(false) => reasons.push(Withheld::TargetCannotFence(change.to.0.clone())),
+    None => reasons.push(Withheld::TargetNotReported(change.to.0.clone())),
+}
+```
+
+Both still hold the failover back, so nothing fails over onto a node that
+might not be able to fence. What changes is what the leader says.
+`Withheld::waits_for_report` is true only for the new variant, and
+`withheld_line` in `bun::failover` builds the log line from it: a wait for a
+report reads "default/ex-db waits to fail over: lab-2 hasn't reported yet
+whether it can stop the app ...", with no command in it. Advice to fail
+over by hand is for a reason an operator can act on, and a report due in
+seconds isn't one; acting on it would race the leader's own failover. The
+manual path makes the same split: `relish volumes failover` onto a node the
+leader hasn't heard from yet is refused with "try again shortly", not with
+the "can't stop the app" a rootless node gets.
+
+`match` is the reason this is hard to get wrong a third time: with no `_`
+arm, adding the variant made the compiler list every place that has to say
+something about it.
+
+The fix's review found the other side of "wait for the report": a wait with
+no end. A node alive in gossip whose reports never reach the leader (its
+Bun wedged, its API port blocked) would have been "not reported yet"
+forever, and the log would have promised "within seconds" for a day. So
+the `Option<bool>` became an enum of four, `TargetFencing`: `Fences`,
+`CannotFence`, `NotReportedYet` and `Overdue { overdue_secs }`. The
+aggregator already gave each member a deadline for its state reports,
+`stale_since`: one report timeout after its last report this term, or after
+the leader started listening or the node joined. The first version of
+`Overdue` read that, and the next review pointed out that it answers the
+wrong question: a node whose state reports arrive but whose capability
+reports don't would never be overdue. So the aggregator now keeps the same
+bookkeeping for capability reports alone (`capability_freshness`, cleared
+with the term, seeded for each member as it appears) and publishes
+`capability_overdue_since`. `fencing_map` reads the capability reports and
+those deadlines into one map, copied out of the `watch` in a single
+statement, and every caller (the leader's round, the manual failover, the
+evidence `relish inspect` and `relish wtf` read) looks nodes up in it. Past
+the deadline the reason is `TargetReportOverdue`: "node-2 hasn't sent the
+leader its capability report (1m 35s past its deadline) ...; check its
+Bun". Still no failover, by itself or by hand.
+
+`relish resilience` and `relish wtf`'s assessment of what a node's loss
+would do used to read fencing from the scheduler's cache, which can't tell
+"never reported" from "overdue"; the assessment now takes the same map, so
+it names an overdue standby exactly as the leader's log does.
+
+Two smaller things came out of the same review. `Withheld::by_hand_possible`
+says whether `relish volumes failover` would take the failover despite a
+reason; the fencing reasons are the ones it wouldn't, so neither the log
+line nor the resilience assessment offers the command when one of them
+holds. And the evidence `relish wtf` builds its `failover-withheld` finding
+from had passed `Some(true)` for fencing, a placeholder from before there
+was anything to pass, so a standby that couldn't fence never showed up
+there. It now passes the map, and leaves out only the short wait.
+
+### One number, not one number and a minute
+
+An app says `max_loss = "5m"`. How much can it lose? In 0.4.2 the honest
+answer was: almost seven minutes. Not on a normal day, but nothing in the code
+stopped it, and the manual said "plus a minute" where it should have said
+sorry ([#3385](https://github.com/reliaburger/reliaburger/issues/3385)).
+
+Two minutes had crept in, each for a good reason. The leader allowed a copy to
+be a minute older than the window, because a copy takes time to send and
+report. And it judged only the copy's *age*, when a home that's cut off goes
+on writing until its lease stops it, which is up to a minute after anyone
+last heard from it. We'd already counted that second minute in the failover's
+record. We just hadn't asked whether it still fitted.
+
+So let's do the sum properly. What can be lost is everything the home wrote
+after the cut:
+
+```text
+loss <= (when the leader last heard the home - when the cut was taken) + the lease
+```
+
+```rust
+pub fn loss_bound_ms(taken_unix_ms: u64, heard_unix_ms: u64) -> u64 {
+    let lease_ms = u64::try_from(LEASE.as_millis()).unwrap_or(u64::MAX);
+    heard_unix_ms
+        .saturating_add(lease_ms)
+        .saturating_sub(taken_unix_ms)
+}
+
+pub fn within_window(taken_unix_ms: u64, heard_unix_ms: u64, max_loss_ms: u64) -> bool {
+    loss_bound_ms(taken_unix_ms, heard_unix_ms) <= max_loss_ms
+}
+```
+
+It's three lines of arithmetic, and it's worth being fussy about them. The
+lease runs from when the home *sent* its renewal, which is before the leader
+heard it. And the owner kills the app five seconds before the lease ends, yet
+we count all sixty. Those five seconds are for what the sum can't see: a clock
+drifting over the lease, a kill that takes a moment, and wall clocks on two
+nodes that NTP keeps close but not equal. We assume they're within about three
+seconds of each other. If yours aren't, fix NTP first.
+
+`withheld_all` asks `within_window` before the leader decides. The council
+asks again in `admit`, for automatic failovers only: someone may have lowered
+the window while the entry was on its way, and a promise that one node checks
+is a habit, not an invariant. An operator can still fail over past the window.
+Losing six minutes of writes may well beat losing the evening, but that's a
+person's call.
+
+Now, a stricter rule is easy to write and easy to make useless. If a healthy
+standby's copy doesn't fit, no app ever fails over by itself again, and we've
+"fixed" the loss by removing the feature. How old does a healthy copy get? A
+new one starts every half of `max_loss`. It's picked up on a two-second poll,
+sent, and reported on the next poll. And when the home was *also* the leader,
+its successor can't know when it was last heard from, so it counts from its
+own takeover, a few seconds later. The other half of the window has to hold
+all of that and the lease:
+
+| | |
+|---|---|
+| Polls and the report | 5 s |
+| Sending the copy | 15 s |
+| A new leader takes over | 10 s |
+| The writer lease | 60 s |
+| **Half the window** | **90 s** |
+
+Twice 90 seconds is three minutes, and that's the new minimum. It was one
+minute, which couldn't work: a 60-second lease alone filled it. The constant
+is written as the sum, so changing the lease changes the minimum:
+
+```rust
+pub const MIN_MAX_LOSS: Duration = Duration::from_secs(
+    2 * (COPY_POLLS.as_secs() + COPY_SEND.as_secs() + LEADER_TAKEOVER.as_secs() + LEASE.as_secs()),
+);
+```
+
+That works because `Duration::from_secs` and `as_secs` are `const fn`:
+functions the compiler can run while it compiles, so their results can
+initialise a constant. In C you'd reach for a macro here, and in Go or Python
+you'd compute it at start-up. Rust checks the arithmetic at build time, and an
+overflow is a compile error.
+
+The sum also found a bug in the copy loop. It counted the interval from when
+the last copy *arrived*, so a copy that took 15 seconds to send made the next
+one 15 seconds late, and then took 15 seconds itself. The sending time counted
+twice. `CopySchedule` now counts from when the copy was asked for. It keeps
+the *first* ask when one fails, because the home hands a retry the cut it
+already took:
+
+```rust
+.unanswered
+.get_or_insert(asked);
+```
+
+`Option::get_or_insert` fills the option only if it's empty and leaves it alone
+otherwise: Python's `setdefault`, for one value.
+
+The warning had to move as well. It used to say a copy was stale once it was
+older than `max_loss`, which is now a minute after the app has already lost
+its automatic failover. `late_copy_ms` picks an age at least 70 seconds before
+that, because that's how long an alert can take to fire: ten seconds to
+collect, then two evaluations thirty seconds apart. Under five minutes there
+isn't room. Seventy seconds before a three-minute window's copy is too old,
+a healthy copy is only 50 seconds old. We first split the difference, at 110
+seconds against 120, and the review asked what that bought. Nothing: an alert
+ten seconds early is still a minute late, and a send of 16 seconds would have
+put a note under `relish apps` at every copy. So with a short window, late
+means too old, and the manual says so.
+
+The review found two more things, and both were about *whose clock*.
+
+The leader clamps a cut's time to its own clock when it records it, so we'd
+written that a home with a fast clock could only gain the seconds a copy takes
+to arrive. True, unless the home is the leader. Then both stamps come from
+the same wrong clock. Say it's ten minutes fast, its copies have failed for
+nine minutes, and it dies. The next leader reads a cut dated a minute into
+the future, works out a loss of under a minute, and fails over, losing nine.
+There's a third clock to ask, though. The standby knows when it asked for
+that cut, and it asked *before* the home took it. So it reports the earlier of
+the two:
+
+```rust
+pub fn reported_taken_ms(home_unix_ms: u64, first_asked_unix_ms: Option<u64>) -> u64 {
+    first_asked_unix_ms.map_or(home_unix_ms, |asked| asked.min(home_unix_ms))
+}
+```
+
+`map_or` takes the value for `None` first and the function for `Some` second.
+It reads backwards until you've seen it a few times. The minimum can only make
+a copy look older, which is the safe way to be wrong. "First asked for *that*
+cut" took some care: the home hands out the same cut again for up to an
+interval and then takes a new one, so the schedule remembers which name the
+home answered with, and starts afresh when the name changes. It also holds on
+to an ask while its copy is arriving, even if the order is missing from a poll
+in between. One fast clock can't hide a loss now. Two can, if they're the
+home's and the standby's. So can a new leader whose clock is slow, and so can
+a standby that forgot when it asked, because its Bun restarted in the middle
+of the copy, or because the copy finished during a poll where the order was
+missing. We wrote those down in the manual rather than add a clock protocol.
+
+The other was ours to find, and we found it writing the test for the notice.
+`relish wtf` judged a copy by its age *now*. While the home is up that's the
+same thing. Once it's dead, nothing is being written, yet the copy goes on
+ageing, and within a minute or two of the crash wtf announced that the leader
+wouldn't fail the app over and suggested doing it by hand, while the leader sat
+there about to do it. A stricter limit made the false alarm more likely.
+It's the leader that answers that question, so now it gives its own number:
+when it last heard from the home.
+
+Our first version of that had a bug of its own. To read the number it called
+`observe_term`, which starts the count if the term is new, and the failover
+waits from that same count. So someone typing `relish wtf` could start the
+clock, a moment before the node had really won the term. A read mustn't do
+that. `silence_in_term` takes `&self`, not `&mut self`, so the compiler now
+refuses any write inside it, and a term nobody has counted in yet reads as
+"heard from just now".
+
+What does it cost? Lose the home, and then lose the leader while it's waiting
+out the two minutes, and the new leader counts from its own takeover, up to two
+minutes late. With a short window the sum no longer fits, and the app waits
+for a person although its copy was fine. 0.4.2 would have failed it over. We
+could have the council remember when each home went quiet, so that a new leader
+needn't guess, but that's a new thing to keep in Raft and to get right, for the
+second fault in a row. An app that cares can state eight minutes or more.
+
+The proof is in the lease model from the start of this chapter, extended
+rather than copied. The standby now copies the volume the way the product
+does, the nodes' wall clocks disagree by up to three seconds, and the model's
+app writes for as long as it runs, so the model knows the *true* loss of every
+failover. A fourth invariant, I4, compares three numbers: the true loss is no
+more than the record says, and the record says no more than `max_loss`. A
+second property kills the home of a healthy cluster at a random moment, leader
+or not, at exactly three minutes, and insists that it fails over. The two pull
+in opposite directions, which is the point: one rule that never fails over
+satisfies the first, and one that always does satisfies the second.
+
+- `no_automatic_failover_loses_more_than_the_window` is I4 under every fault
+  the model has, with random windows and sending times.
+- `a_healthy_standby_always_fails_over_at_the_shortest_window` is the other
+  property.
+- `one_clock_minutes_ahead_never_hides_a_loss` is I4 again with one node's
+  clock up to twenty minutes fast, leading or not, and
+  `a_leading_home_with_a_fast_clock_cant_pass_off_an_old_copy_as_fresh` is the
+  review's example. Without the standby's own time it loses 600 seconds
+  against a record of 70.
+- `a_minute_of_slack_loses_more_than_the_window` puts 0.4.2's slack back and
+  checks that the model objects. `the_window_is_reached_and_held` checks that
+  the runs have failovers, withheld ones, and losses near the limit, so the
+  first property isn't true for want of trying.
+- `the_leader_fails_over_only_when_the_whole_possible_loss_fits_the_window`
+  and `the_council_refuses_an_automatic_failover_that_may_lose_more_than_the_window`
+  pin the edge to the millisecond.
 
 ### What the tests check
 
@@ -1963,6 +2561,22 @@ handed the old app's copy as its volume.
   leader's round against gossip states, and
   `a_failover_by_hand_needs_the_operators_word_and_a_whole_cut` the manual
   path, down to the old home's renewal being refused.
+- `a_fresh_leader_waits_for_the_standbys_report_and_never_advises_a_failover_by_hand`
+  runs two rounds of a new leader that has no capability reports, checks it
+  wrote nothing and logged a wait with no command in it, then hands it the
+  report and checks the next round fails over;
+  `a_standby_not_heard_from_yet_is_a_wait_not_a_refusal`,
+  `a_standby_whose_reports_are_overdue_is_named_as_a_problem` and
+  `the_fencing_map_reads_reports_and_their_deadlines` check the reasons and
+  where they come from; `the_withheld_line_advises_a_failover_by_hand_only_when_one_would_work`,
+  `a_standby_that_cant_fence_or_hasnt_reported_isnt_offered_by_hand` and
+  `failover_evidence_names_a_standby_that_cant_fence` and
+  `a_standby_whose_capability_report_is_overdue_is_named_by_the_assessment`
+  what each reader says;
+  `capability_reports_are_overdue_only_past_their_deadline` runs the real
+  aggregator through a fresh leader, a late joiner and a node whose state
+  reports arrive without capability reports; and through the API
+  `a_failover_by_hand_onto_a_node_that_cant_fence_or_is_silent_is_refused`.
 - `standby::activate`'s tests crash it after each step with plain
   directories, and `a_pruned_cut_gives_way_to_a_newer_one_of_the_same_volume`
   checks the fallback and its refusal of another volume's cut, and `btrfs_failover_activates_the_received_cut_and_sends_back_against_it`
@@ -2216,7 +2830,8 @@ import:
 1. Make the staging (`prepare_move_staging`) and empty it. An earlier attempt
    that crashed before its receipt left nothing worth keeping.
 2. Check before trusting anything: the store URL (no credentials, no
-   presigned query, since the move's record is readable by any token), then
+   presigned query, since the move's record is readable by any unscoped
+   token), then
    the archive's header and the manifest's authentication, from a ranged
    read of at most a few hundred bytes. Only then do the manifest's sizes
    mean anything, so only then does the target check the archive fits: its
@@ -2319,6 +2934,340 @@ written side by side. Each now has its own variant, so the message names the
 command you ran. And because `relish` now reads the spec first, an app that
 isn't applied answers 404 there; `relish` says what the cluster's own refusal
 says, "apply it first, stopped if you like", rather than the bare 404.
+
+### An archive from a home that had moved on
+
+The Wyse exit test found the next hole (#3367). We pulled the cable on
+`wyse-2`, and the leader failed `ex-db` over to `wyse-3` within the minute.
+`wyse-2` didn't know. Its snapshot schedule kept going, every five minutes,
+of a volume nobody wrote to any more, and when the cable went back in it
+uploaded the lot. `relish snapshot list` showed `wyse-2` archives taken at
+20:51:52 and 20:56:52, after the failover. A restore picks the newest
+snapshot, so a restore run in the 40 seconds before `wyse-3`'s first sweep
+would have put the stale copy back and thrown away every write the new home
+had taken. That run got lucky: the new home's archive was already there when
+the stale ones arrived. A cut shorter than the snapshot interval wouldn't be.
+
+A scheduled snapshot is a claim: this was the app's data at this moment.
+Only the app's home can make it. Again there are two fixes, one at each end.
+
+The node now asks before it snapshots. The placement reconciler, after every
+poll it acts on, records which apps the leader places on the node and which
+of them has a standby, and the sweep checks each app against that before it
+touches its volumes:
+
+```rust
+pub enum SnapshotScope<'a> {
+    Everything,
+    Placed {
+        placed: Option<&'a PlacedApps>,
+        leases: &'a LeaseBook,
+        now_ns: u64,
+    },
+}
+```
+
+`'a` is a lifetime parameter: the enum holds references, and the compiler
+needs to know they outlive it. Bun builds one for each sweep from the
+reconciler's latest record and the process's lease book. A Bun with no
+cluster gets `Everything`. A cluster node gets `Placed`, and snapshots an app
+only if the leader placed it there and, for an app with a standby, only while
+`LeaseBook::leases_app` says a replica of it holds a lease that would still
+let it run. That last check is the one that matters for a cut-off home. Cut
+off, it hears nothing from the leader, so its record of the placement goes
+stale and still says the app is its own. But its lease runs out 40 to 60
+seconds after the cut, before the leader may fail the app over, and the
+snapshots stop when the writes do. A Bun that has just started has no record
+at all (`None`), and snapshots nothing until the leader has answered.
+
+The sweep does its disk work inside `spawn_blocking`, whose closure must be
+`'static`: it may outlive the function that spawned it, so it can't borrow
+anything from it. A `SnapshotScope<'a>` borrows, so it can't go in. Instead
+`settle()` turns it into an owned `SettledScope` first, a verdict for every
+app placed here, taken at one instant. The sweep takes that, and a clone of it
+moves into the closure. It also means a sweep that takes a while judges every
+app by the same moment.
+
+Our first version left it there, and the review found what that cost. The
+example schedule is daily. If the leader happened to be unreachable for a
+minute when the sweep fell, the lease had run out, and the app had no archive
+that day although its node was healthy again seconds later. So each
+`SkipReason` now says whether it may pass (`may_pass()`: no lease, or no
+answer yet), and the loop keeps those apps in a set and looks again every
+minute:
+
+```rust
+let regular = tokio::select! {
+    biased;
+    _ = shutdown.cancelled() => break,
+    // ... a stopped app's last snapshot, below ...
+    _ = ticker.tick() => true,
+    _ = tokio::time::sleep(SWEEP_RETRY), if !waiting.is_empty() => false,
+};
+```
+
+`select!` normally polls its branches in a random order, so that a busy one
+can't starve the others. `biased` makes it go top to bottom. We need that
+here: when the regular sweep and a retry fall due together, the regular sweep
+must win, since it takes the waiting apps too, and the other order would
+snapshot them twice. The `if` after a branch is a precondition: with nothing
+waiting, that branch is off. A retry sweeps only the apps that waited, so no
+app gets a second snapshot.
+
+#### The last snapshot of a stopped app
+
+A stopped app isn't placed anywhere, so the same rule dropped it from the
+sweeps. We wrote that off as harmless, "since nothing writes to it". The
+review disagreed, and it was right: with a daily sweep, an app stopped 23
+hours after the last one has 23 hours of writes in no archive, and used to get
+them archived an hour later. Now its node takes one last snapshot.
+
+The hard part is knowing that it may. The node sees only that the app has left
+its placement, and it can leave for many reasons: a stop, a move, a failover
+while the node was cut off, a delete. The writer lease can't tell either,
+since a stopped app has none. So once the replica has stopped, the reconciler
+asks the leader for the app's row in `/v1/diagnostics/apps`, and takes the
+snapshot only if the app is stopped, this node is still the home of its
+volumes, and no move holds the copy. A cut-off home can't get that answer. A
+home that comes back after a failover gets one that names another node, even
+if the app has been stopped there since.
+
+It also had to survive a restart of Bun between the stop and the snapshot, and
+that came down to order. The reconciler keeps a checkpoint of the apps it
+owns, and forgets one only when its retirement is confirmed. We put the
+snapshot between the two:
+
+```rust
+if confirmations.is_empty()
+    && self
+        .final_snapshot(leader_url, &id(&key), last_snapshots)
+        .await?
+        == LastSnapshotStep::Unsettled
+{
+    forget_convergence(applied, key, self.checkpoint_path).await;
+    continue;
+}
+let mut next = applied.clone();
+next.remove(&key);
+```
+
+`final_snapshot` returns `Option<LastSnapshotStep>`. The `?` deals with the
+`Option`: `None` means Bun is shutting down, and the function returns. What's
+left is one of two values. `Unsettled` means the leader couldn't be asked, or
+the snapshot failed, so the app stays in the checkpoint and a later cycle
+retires it again, which does nothing to a stopped app and leads back here. A
+Bun that restarts finds the app still in its checkpoint and does the same. No
+new file, and no new field in an old one.
+
+#### The stop that wasn't called one
+
+`relish stop` isn't the only way to stop an app where it is. `relish drain
+--force` does it to every app whose data can't leave the node, and the second
+review found that those had lost their archive altogether. The scheduler drops
+the placement, so the sweep skips the app, and the council doesn't call it
+stopped, so there was no last snapshot either. Before our fix the sweep had
+still taken it.
+
+Dropping the `stopped` test wouldn't have been enough. Take an app with two
+replicas and drain one of their nodes by force. The app's placements and homes
+then name the other node only, and from the drained node that looks exactly
+like having been moved away. The council does know better: the drain's record
+lists each replica it stopped. So the leader's row for an app gained a field,
+`force_stopped_on`, and the node checks that as well.
+
+A drain can stop a replica for more than one reason, and only data left on the
+node deserves a snapshot. `Blocker`, the enum that names the reason, answers
+that itself:
+
+```rust
+pub fn leaves_data(self) -> bool {
+    match self {
+        Blocker::ManagedVolume | Blocker::HostPath => true,
+    }
+}
+```
+
+There's no `_ =>` arm, on purpose. Rust refuses a `match` that doesn't cover
+every variant, so whoever adds a third blocker can't build until they've said
+which kind it is. A wildcard would have answered for them.
+
+The drain's record had a blind spot of its own. It said what the drain did,
+and kept saying it until the node was uncordoned, even if an operator had
+restored the app onto another node meanwhile. The copy here is then an old
+one. At first we had the leader look through its list of moves, and leave out
+a node that the latest one took the replica from.
+
+Writing that down raised a worse question: what else reads that record? The
+scheduler does. It takes the stops away from the count the app asks for, so
+that nothing starts the app again on an empty volume. One replica wanted, one
+stopped, none to run. So restore the app onto another node while the drain is
+on, and the scheduler's next pass stops it there too. We wrote the test before
+believing it, for a restore, a cold move and a failover, and all three ended
+with the app on no node at all.
+
+The stop has to end when the replica is handed on, and the obvious way was to
+ask the list of moves again, after every entry the council applies. We tried
+that against the tests, and it was wrong twice. The list has a move from the
+moment it's asked for. The stop went with the request, so nothing held the app
+stopped while its archive was still being fetched, and a restore that was
+cancelled left it that way. And an old move looks like a new
+one: an app that moved off a node last month, came back when its new home was
+decommissioned, and is now stopped by a drain has "left this node" as its
+latest move, so the drain couldn't hold it at all.
+
+So we end it in the one entry where the replica changes hands, next to the
+line that writes its new placement:
+
+```rust
+if let crate::moves::Applied::Activated { replica, target } = applied {
+    crate::cluster::drain::end_forced_stop(&mut self.state, &replica);
+    // ... place the replica on the target ...
+}
+```
+
+`if let` with a pattern on the left both tests and takes apart: the block runs
+only for the `Activated` variant, and `replica` and `target` are its fields.
+There's no moment at which the app is placed on the new node and still counted
+as stopped, as every council member applies an entry whole or not at all. And
+the leader no longer has to look at any moves to say which nodes hold a
+stopped replica. The record is now right by itself.
+
+One more order of events needed care. `relish drain --move-volumes` stops a
+replica to carry its data away, and the operator may lose patience and add
+`--force`, which cancels the move. The node had looked once, seen a move, and
+forgotten the app. Now a move that holds the copy means "not settled": the
+node looks again each minute until the move has ended one way or the other.
+
+#### When the last snapshot fails
+
+A failed sweep is no great matter: the next one tries again. A stopped app has
+no next one. Our first version logged the error and forgot the app, so a disk
+that was full for a minute cost everything since the last sweep.
+
+`LastSnapshots` in `bun/last_snapshot.rs` now keeps the apps that wait, each
+with its count of failed tries, the volumes still to do and the time it's due.
+Five tries, a minute apart. Only the volumes that failed are tried again, as a
+second snapshot of the others would use the space the failed one needs. A
+volume that isn't on Btrfs is tried once, since no number of tries will help.
+
+What matters more is when *not* to try. Between two tries the operator may
+have started the app again, or restored it on another node. The first puts the
+app back in the node's assignments, which drops it from the list. For the
+second we ask the leader again before every try, not just the first.
+
+A snapshot can also hang, on a disk that has stopped answering. The work runs
+in `spawn_blocking`, which can't be cancelled, so timing out and starting
+another would leave two at once on a sick disk. Instead we keep the task:
+
+```rust
+let error = match tokio::time::timeout(patience, &mut running).await {
+    // ...
+    Err(_) => {
+        waiting.running = Some(running);
+        "it is still running".to_string()
+    }
+};
+```
+
+`timeout` takes ownership of the future you give it, and drops it when the
+time is up. Passing `&mut running` lends it instead: a mutable reference to a
+`JoinHandle` is a future too, so `timeout` drops only the reference, and we
+still hold the handle to look at next time.
+
+The wait has one more trap in it. We wait up to a minute for a snapshot, and
+the apps of one pass wait their turn, so a forced drain that stops ten apps on
+a hanging disk held the node's reconciler for ten minutes. All ten are on the
+same disk, so the second minute tells us nothing the first didn't. The minute
+now belongs to the pass: each app's wait comes out of what's left, and once
+it's gone the remaining snapshots are started and looked at next time.
+
+After the fifth failure the node gives up and records an event, which
+`relish wtf` turns into a warning that names the node and what to run. The
+count lives in memory, so a Bun that restarts starts again from five. We could
+have put it in the checkpoint, but a restart is often what an operator does
+after fixing the disk, and then five fresh tries are what they want.
+
+A deleted app leaves no last snapshot. The council forgets an app's homes and
+moves when it's deleted, so nobody can say whether this node's copy was the
+current one, and a stale archive is worse than a missing one. The manual says
+to stop an app before deleting it.
+
+#### Choosing past a stale archive
+
+The other end is the restore. Even with the node fixed, a store can hold an
+archive a node took after it had handed the app on: one a node of an older
+build uploaded, one from a node whose clock ran fast, or from an app with no
+standby, cut off and restored elsewhere on the operator's word that the node
+was off. So `relish` now asks the leader for the cluster's move records too, and
+turns the app's moves, failovers and restores past activation into
+`Handover`s: from, to, and when it was asked for. An archive is left out if
+the last handover before it that involves its node took the app away from
+that node:
+
+```rust
+handovers
+    .iter()
+    .filter(|handover| handover.at_unix_ms <= taken_ms)
+    .filter(|handover| handover.involves(&manifest.node))
+    .max_by_key(|handover| handover.at_unix_ms)
+    .filter(|last| last.took_it_off(&manifest.node))
+```
+
+`max_by_key` gives an `Option`, empty when the node took part in no handover
+before the snapshot. `Option::filter` keeps the value only if the closure says
+yes, so what comes out is the handover that took the app off the node, or
+`None`: a node that never handed the app on, or got it back, took a current
+copy. We return the handover rather than a `bool` because the operator needs
+to hear about it. `newest_whole_snapshot` picks from the archives with no such
+handover, and `relish` prints every newer one it skipped, with the move that
+made it stale. If only stale archives are left, the error lists them and
+points at `--archive`, which still takes any archive you name: an operator who
+wants the old home's copy back can have it.
+
+"Asks the leader" was the worst bug of the first version. `GET /v1/moves`
+answered from the state of whichever node you asked. That looks harmless, as
+every node runs the council's code, but only up to seven of them are members.
+On the others the state is empty, so a restore sent to a worker got an empty
+list, concluded that the app had never moved, and took the stale archive:
+the original bug, with nothing to warn you. The route is now a leader read
+like the app's spec. A node that isn't the leader forwards it, and when no
+leader can answer it's a 503. An empty list and "I don't know" are different
+answers, and an API that says the first when it means the second will
+eventually be believed.
+
+The records have a second limit: not every change of node is a move. When an
+app's home is decommissioned, the scheduler places the app afresh, and no
+`MoveRecord` is written. Say `db` failed over from `a` to `b`, `b` died for
+good, and the scheduler put `db` back on `a`. The last record still says `a`
+gave it away, so all of `a`'s new archives would be skipped and `b`'s old one
+restored. So `relish` also reads the app's present home, and when the last
+move on record didn't lead there, it refuses to choose and asks for
+`--archive`. We thought about guessing from the times instead, and didn't: a
+restore that stops and asks costs a minute, and one that picks wrong costs the
+data. The price is that a scheduled rehearsal of such an app needs its
+archives named by hand until the app next moves. Naming one in the schedule
+itself would be worse than the failure: it would rehearse the same archive for
+ever, and pass.
+
+A handover counts from its request, not from activation, because the record
+keeps only the request time and the time of the last phase change. That can
+err both ways. The source runs, and snapshots, until it's fenced, which waits
+for the target to pull the image, so archives it took in those seconds or
+minutes are skipped though they were current. And the new home counts as
+current from the request, so a stale archive that it took before it became the
+home again passes. After this change that takes an older build, or a cut-off
+home with no standby. The two times also come from two clocks, the archive's
+from its node and the move's from the leader, so a clock that's off by a
+minute can put an archive on the wrong side. Printing what was skipped is how
+an operator catches these.
+
+We didn't put the placement epoch in the archive manifest, which would have
+ordered archives without asking the cluster: the manifest is authenticated
+over its exact fields, so a new field is a format change, and a council
+recovered from a backup can hand out epochs it has already used. The records
+aren't complete either. The council keeps the last 50 finished moves, deleting
+an app drops its own, and a recovered council has only those in the backup.
+Where there's no record, an archive is judged by its time alone, as before.
 
 ### Picking a node
 
@@ -3047,9 +3996,8 @@ withheld_all(state, change, home_heard_unix_ms, target_fences)
 empty: exactly the old signature, from the same checks, in the same order.
 The assessment passes "now" as the moment the home was last heard from, as
 if it died this second, so the copy's age is today's age. The leader, when
-it really happens, counts to the home's last renewal instead and allows
-`max_loss` plus a minute, so a copy right at that edge can be judged one way
-by the forecast and the other by the leader. That's why the gate's lane
+it really happens, counts to the home's last renewal instead, so a copy
+right at the edge of its window can be judged one way by the forecast and the other by the leader. That's why the gate's lane
 shouldn't read the edge strictly.
 
 The first review of this PR tightened three more things. "About two
@@ -3153,17 +4101,42 @@ file, caught it.
 
 ### What the record says, and what the ledger says
 
-The failover's record carries `cut_age_ms`, which the product reads as "the
-writes in this window are on the old home's copy". The ledger shows it's an
-upper bound, and a loose one. The age is measured when the failover
-activates, so it includes the two minutes the leader waited for the home to
-be declared dead, and nothing was written in those two minutes. With a
-two-minute `max_loss`, every automatic failover's record says it lost more
-than the window, and its event goes out as critical, while the ledger shows a
-minute or less lost. The lane judges the loss from the ledger, checks the
-record's age is never smaller than it, and counts the records that call
-themselves over the window, so the gap shows in every gate record until the
-product measures the loss from the last write it could have taken.
+The failover's record carries two numbers. `cut_age_ms` is the cut's age when
+the failover activated. It includes the two minutes the leader waited for the
+home to be declared dead, when nothing was written, so it's only for display.
+`loss_bound_ms` is the promise: from the cut to the home's last word, plus the
+lease it may have written under after it. The lane reads the real loss from
+the ledger, checks that the record's numbers are never smaller, and fails any
+automatic failover whose `loss_bound_ms` is over `max_loss`, even when the
+ledger lost less. The promise is what the leader *allowed*, not what it got
+away with.
+
+### A daemon set's missing copy
+
+The resilience lane's first failure in a gate was the lane's own. In the
+0.4.2 gate's V02 fast rerun the failover lane kept node 1 off for 322
+seconds, and the lane failed twelve apps for it: the assessment had said
+each needed no replacement (`not_needed`), and each ended at 2 of 3. All
+twelve were daemon sets. A daemon set runs one copy per node, so on three
+nodes, losing one leaves two, and nothing replaces the third: there's no
+node left without a copy. That's exactly what `not_needed` says. The check
+had lumped it in with `restored`, which promises the app gets back to the
+count it had before, and held the daemon sets to that count too (#3388).
+
+The fix is in the checker, not the product. For `not_needed` it now expects
+the count before less the copy on the lost node (one, when the assessment
+lists that node among the app's), so a daemon set passes at 2 of 3 and
+still fails if a survivor's copy goes too. Replayed on the run's evidence,
+the same loss judges 22 apps and finds nothing optimistic. The test that
+pins it is the failing case itself: a daemon set on three nodes, node 1
+lost for 322 seconds, two copies left.
+
+A wording question hid in there. The assessment's `Replacement` enum is
+documented as "whether the survivors can restore an app's replica count",
+and a reader who takes "replica count" as the count before the loss reads
+`not_needed` as a promise of 3 of 3. For a daemon set the count *is* one per
+node that's up, so the promise holds; the manual now says so in the same
+place it shows the line.
 
 ### Lanes that wait for their feature
 
@@ -3226,12 +4199,12 @@ standby. It has a shell on every VM, so every fault is the real thing:
 | Hung Bun | `SIGSTOP` |
 | Late answer | `tc` netem holding the home's traffic to the leader's API back 1.5 s |
 
-`failover_recovery.py` lists the twelve scenarios and says what each one
+`failover_recovery.py` lists the fourteen scenarios and says what each one
 proves, and it judges what the script records. The scenarios run back to
 back on one cluster, each from wherever the last one left the app, so the
 home and the standby swap sides as it goes.
 
-### Twelve ways to break one failover
+### Fourteen ways to break one failover
 
 The phases are few, because the failover is one Raft entry. Before it, the
 leader waits: two minutes of gossip calling the home dead, 80 seconds of
@@ -3251,6 +4224,17 @@ each, on each node that has a part in it:
   didn't see, so the check is a number: the failover must come at least
   `failover_after` after the crash. A leader that carried the old count
   over would decide within seconds.
+- **`home-leads` and `leader-lost-waiting`.** Both came with the
+  [three-minute window](#one-number-not-one-number-and-a-minute). The home
+  loses power while it leads, and the app must still fail over by itself:
+  that's the ten seconds the sum allows for a takeover, so the record also
+  says how long each one really took. Then the leader is lost during the wait,
+  at the same window, and the app must *not* fail over. It waits for a
+  person, and `relish wtf` has to say so with the sum. No command hands the
+  lead to a node, so the script stops whoever else leads, until the home wins
+  an election. At first it only killed the leader's Bun. systemd had that Bun
+  back in about eight seconds, and it went on leading in the same term:
+  fifteen kills made one election, and the home never got its turn.
 - **`leader-crash-committing`.** The leader dies the moment its entry is in
   the log, before it learns the outcome. The next leader reads the entry and
   writes no second one: the scenario counts the app's failover records.
@@ -3369,8 +4353,8 @@ copy is still there with its writes.
 
 ### Twelve out of twelve, twice
 
-With the fix, the whole profile passed on both platforms on 29 December
-2026, against development binaries from the train: on the Mac, where the
+With the fix, the whole profile (twelve scenarios then) passed on both
+platforms on 29 December 2026, against development binaries from the train: on the Mac, where the
 quickstart's VMs run under Apple's Virtualization framework, and on Linux,
 where they run under QEMU with KVM (inside a Lima VM, with nested
 virtualisation). Each run took about 40 minutes. The numbers agree to
@@ -3415,6 +4399,30 @@ the copies it appears in, and fails if any two runs overlap in time. By the
 last scenario each node holds six copies, the history of every failover so
 far, and on the Linux run after the fix none overlapped: 12 of 12 again.
 
+### The check that passed an empty volume
+
+On 1 January 2027, `leader-lost-waiting` passed, and it shouldn't have. In
+that scenario nothing may fail over: the app waits for its home and goes back
+to it. The record said the app was serving and its ledger had no gaps. Both
+were true. But the app was serving on the *other* labelled node, and its
+ledger began at line 1, because its volume was new. The 113 lines written
+before the fault were still on the old home, and no check looked for them.
+[Chapter 2](02-finding-friends.md) has the bug (#3454). This is about the
+check.
+
+"It serves, and its ledger is whole" describes an app that kept its data. It
+also describes one that lost everything and started again. So each scenario now
+reads the home's ledger before the fault too, and compares. The serving ledger
+must start with the same run at the same first line, and it may go back only
+as far as the cut the failover's own record names. Without a failover it may
+not go back at all, and the app must be on the home it had.
+
+The run that fooled us is now a fixture: its first six scenarios, as recorded,
+in `fixtures/failover-recovery-empty-volume.jsonl`. The test judges the sixth
+a failure and the four before it a pass, so the new rule isn't just stricter
+about everything. Since the bug was a race, a full run does this scenario three
+times.
+
 ## Pulling the plug for real
 
 Twelve scenarios in VMs prove a lot, but a VM never had its power lead
@@ -3436,7 +4444,8 @@ while a restore that picks "the newest archive" can pick the old home's.
 On the Wyses the stale archives showed up in the listing but were never the
 newest. 0.4.2 ships with it as a known issue, and with the advice to name
 the archive shortly after a failover
-([#3367](https://github.com/reliaburger/reliaburger/issues/3367)).
+([#3367](https://github.com/reliaburger/reliaburger/issues/3367)). 0.4.3 fixes it,
+as "An archive from a home that had moved on" above describes.
 
 The release gate then ran the failover-recovery profile on the candidate's
 own build, 12 of 12 on the Mac and 12 of 12 on Linux, rebuilt a three-node

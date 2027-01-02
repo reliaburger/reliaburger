@@ -516,6 +516,8 @@ pub fn skips_home_fence(record: &MoveRecord, reports: &BTreeSet<MoveReport>) -> 
 /// How much later than the noted end a restore's wait for its home's
 /// writer lease must end before the leader notes it again. The note is for
 /// people; a few seconds of a leader's rounds aren't worth a Raft entry.
+/// A home that keeps renewing is noted again only once the noted end has
+/// passed (#3335).
 pub const LEASE_NOTE_SLACK_MS: u64 = 5_000;
 
 /// How much longer `record`'s home may hold its writer lease, if `record`
@@ -898,8 +900,14 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
                     .restore
                     .as_ref()
                     .and_then(|restore| restore.writer_lease_until_unix_ms);
+                // A home that renews pushes the end on with every renewal
+                // (#3335): noted again only once the noted end has passed,
+                // it costs one Raft entry a lease, not one a renewal.
                 noted
-                    .is_none_or(|noted| until_unix_ms > noted.saturating_add(LEASE_NOTE_SLACK_MS))
+                    .is_none_or(|noted| {
+                        until_unix_ms > noted.saturating_add(LEASE_NOTE_SLACK_MS)
+                            && (!count.renewed || context.now_unix_ms >= noted)
+                    })
                     .then_some(MoveChange::WriterLeaseWait {
                         id: record.id,
                         epoch: record.epoch,
@@ -1354,6 +1362,51 @@ mod tests {
             to(next(&record(MovePhase::StateReady), cold)),
             Some(MovePhase::ActivationAuthorised),
             "a cold move's source always fences"
+        );
+    }
+
+    /// #3335: a home that keeps renewing pushes its lease's end on every
+    /// renewal, about every ten seconds. Noting each push cost one Raft
+    /// entry per renewal, about 60 before the deadline cancels the
+    /// restore. A renewing home's wait is noted again only once the noted
+    /// end has passed: about one entry per lease.
+    #[test]
+    fn a_renewing_homes_wait_is_noted_about_once_a_lease_not_once_a_renewal() {
+        use crate::moves::writer_lease::{RENEW_EVERY, SILENCE_BEFORE_FAILOVER};
+        let none = BTreeSet::new();
+        let renew_every = RENEW_EVERY.as_millis() as u64;
+        let held_for = SILENCE_BEFORE_FAILOVER.as_millis() as u64;
+        let mut record = restore_home_off(MovePhase::StateReady);
+        let mut notes = 0;
+        let mut last_renewal = 0;
+        // A leader round every half second, up to the deadline.
+        for now in (0..PREPARE_DEADLINE_MS).step_by(500) {
+            if now - last_renewal >= renew_every {
+                last_renewal = now;
+            }
+            let renewing = Context {
+                source: NodeHealth::Down,
+                writer_lease: Some(LeaseCount {
+                    left_ms: (last_renewal + held_for) - now,
+                    renewed: true,
+                }),
+                waited_ms: now,
+                ..context(&none, now)
+            };
+            match next(&record, renewing) {
+                Some(MoveChange::WriterLeaseWait { until_unix_ms, .. }) => {
+                    notes += 1;
+                    record = noted(record, until_unix_ms);
+                }
+                None => {}
+                other => panic!("at {now} ms: {other:?}"),
+            }
+        }
+        let leases = PREPARE_DEADLINE_MS / held_for;
+        assert!(
+            (1..=leases + 1).contains(&notes),
+            "{notes} notes in {} minutes, for {leases} leases",
+            PREPARE_DEADLINE_MS / 60_000
         );
     }
 

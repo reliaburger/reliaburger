@@ -35,17 +35,14 @@ pub struct BuildSpec {
     /// be a repository in this namespace (`pickle://<namespace>/<name>`).
     pub namespace: Option<String>,
 
-    /// Target platform(s) for the build.
+    /// The platforms to build for, such as `linux/arm64`.
     ///
-    /// Defaults to `["linux/amd64", "linux/arm64"]` so images work on
-    /// mixed-architecture clusters. Buildah produces a manifest list
-    /// (OCI index) when multiple platforms are specified.
-    #[serde(default = "default_platforms")]
+    /// Empty when the config names none: the node that takes the build then
+    /// chooses the architectures the cluster's nodes have
+    /// ([`crate::bun::api::build_platforms`]). Buildah produces a manifest
+    /// list (OCI index) for more than one.
+    #[serde(default)]
     pub platform: Vec<String>,
-}
-
-fn default_platforms() -> Vec<String> {
-    vec!["linux/amd64".to_string(), "linux/arm64".to_string()]
 }
 
 fn default_dockerfile() -> String {
@@ -105,26 +102,6 @@ pub fn parse_pickle_destination(dest: &str) -> Result<PickleDestination, ConfigE
     }
 
     Ok(PickleDestination { name, tag })
-}
-
-/// Validate a build's destination: `pickle://` syntax, a context that
-/// exists, and a destination inside the build's declared namespace.
-///
-/// A build in namespace A can't push to namespace B's repositories, nor to
-/// a bare name that belongs to no namespace ([`check_destination_namespace`]).
-pub fn validate_build_namespace(build_name: &str, spec: &BuildSpec) -> Result<(), ConfigError> {
-    check_destination_namespace(spec)?;
-
-    // Context path must exist (or be relative — we check absolute paths only)
-    if spec.context.is_absolute() && !spec.context.exists() {
-        return Err(ConfigError::Validation {
-            field: "context".to_string(),
-            context: format!("build {build_name:?}"),
-            reason: format!("context path {:?} does not exist", spec.context),
-        });
-    }
-
-    Ok(())
 }
 
 /// Check that a build which declares a `namespace` pushes into it.
@@ -234,6 +211,10 @@ mod tests {
         assert_eq!(spec.dockerfile, "Dockerfile");
         assert!(spec.args.is_empty());
         assert!(spec.namespace.is_none());
+        assert!(
+            spec.platform.is_empty(),
+            "the cluster chooses, not the parser"
+        );
     }
 
     #[test]
@@ -257,13 +238,13 @@ mod tests {
             namespace: None,
             platform: vec![],
         };
-        assert!(validate_build_namespace("test-build", &spec).is_err());
+        assert!(check_destination_namespace(&spec).is_err());
     }
 
     #[test]
     fn validate_build_accepts_pickle_destination() {
         let spec = spec("pickle://default/myapp:v1", Some("default"));
-        assert!(validate_build_namespace("test-build", &spec).is_ok());
+        assert!(check_destination_namespace(&spec).is_ok());
     }
 
     fn spec(destination: &str, namespace: Option<&str>) -> BuildSpec {
@@ -279,7 +260,7 @@ mod tests {
 
     #[test]
     fn namespaced_build_with_a_bare_destination_is_refused() {
-        let error = validate_build_namespace("api", &spec("pickle://api:v1", Some("production")))
+        let error = check_destination_namespace(&spec("pickle://api:v1", Some("production")))
             .unwrap_err()
             .to_string();
         assert!(error.contains("production"), "{error}");
@@ -290,27 +271,24 @@ mod tests {
     fn default_namespace_build_with_a_bare_destination_is_refused() {
         // `default` is a namespace like any other: its repositories are
         // `default/<app>`, and a bare name places nothing.
-        assert!(validate_build_namespace("api", &spec("pickle://api", Some("default"))).is_err());
+        assert!(check_destination_namespace(&spec("pickle://api", Some("default"))).is_err());
     }
 
     #[test]
     fn namespaced_build_into_its_own_namespace_is_accepted() {
-        validate_build_namespace(
-            "api",
-            &spec("pickle://production/api:v1", Some("production")),
-        )
-        .unwrap();
-        validate_build_namespace(
-            "api",
-            &spec("pickle://production/api/debug:v1", Some("production")),
-        )
+        check_destination_namespace(&spec("pickle://production/api:v1", Some("production")))
+            .unwrap();
+        check_destination_namespace(&spec(
+            "pickle://production/api/debug:v1",
+            Some("production"),
+        ))
         .unwrap();
     }
 
     #[test]
     fn namespaced_build_into_another_namespace_is_refused() {
         let error =
-            validate_build_namespace("api", &spec("pickle://staging/api:v1", Some("production")))
+            check_destination_namespace(&spec("pickle://staging/api:v1", Some("production")))
                 .unwrap_err()
                 .to_string();
         assert!(error.contains("staging"), "{error}");
@@ -320,7 +298,7 @@ mod tests {
     fn namespaced_build_into_a_name_the_convention_cannot_place_is_refused() {
         for destination in ["pickle://cache/api:v1", "pickle://production//api:v1"] {
             assert!(
-                validate_build_namespace("api", &spec(destination, Some("production"))).is_err(),
+                check_destination_namespace(&spec(destination, Some("production"))).is_err(),
                 "{destination}"
             );
         }
@@ -328,7 +306,7 @@ mod tests {
 
     #[test]
     fn build_without_a_namespace_may_use_a_bare_destination() {
-        validate_build_namespace("api", &spec("pickle://api:v1", None)).unwrap();
-        validate_build_namespace("api", &spec("pickle://team-a/api:v1", None)).unwrap();
+        check_destination_namespace(&spec("pickle://api:v1", None)).unwrap();
+        check_destination_namespace(&spec("pickle://team-a/api:v1", None)).unwrap();
     }
 }

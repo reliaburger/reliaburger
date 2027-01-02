@@ -362,6 +362,9 @@ pub(crate) fn reason(
     if let Some(home) = &app.volume_home_away {
         return Some(format!("waits for {home}, which holds its volume"));
     }
+    if let Some(home) = &app.volume_home_unheard {
+        return Some(format!("waits for {}", home.describe()));
+    }
     if let Some(short) = &app.unschedulable {
         let running = instances
             .iter()
@@ -372,11 +375,27 @@ pub(crate) fn reason(
                 .unwrap_or_else(|| format!("unschedulable: {short}")),
         );
     }
-    instances.iter().find_map(|row| {
-        row.instance
-            .reason
-            .as_ref()
-            .map(|why| format!("{} failed on {}: {why}", row.instance.id, row.node))
+    // One that can't launch needs somebody; one that exited is being
+    // restarted.
+    let row = instances
+        .iter()
+        .filter(|row| row.instance.reason.is_some())
+        .min_by_key(|row| row.instance.state != FAILED)?;
+    Some(format!("{} {}", row.instance.id, trouble(row)?))
+}
+
+/// The state of an instance the runtime couldn't launch.
+const FAILED: &str = "failed";
+
+/// What's wrong with an instance that gives a reason: it `failed on node-1:
+/// binary not found: ...` (#881), or it `exited with code 1 on node-1 and is
+/// starting again` (#3444).
+fn trouble(row: &ClusterInstanceStatus) -> Option<String> {
+    let why = row.instance.reason.as_ref()?;
+    Some(if row.instance.state == FAILED {
+        format!("failed on {}: {why}", row.node)
+    } else {
+        format!("{why} on {} and is starting again", row.node)
     })
 }
 
@@ -496,7 +515,7 @@ pub fn render_apps(rows: &[AppRow], desired: &[DesiredAppEvidence]) -> String {
                 .map(|why| format!("{} (namespace {}) {why}", row.app, row.namespace))
         })
         .collect();
-    // #2114: a standby copy past its window, or no standby at all.
+    // #2114: a late standby copy, or no standby at all.
     notes.extend(rows.iter().filter_map(|row| {
         let standby = desired
             .iter()
@@ -599,6 +618,10 @@ pub fn render_instances(
         .iter()
         .filter_map(|app| app.volume_home_away.as_ref().map(|home| (app, home)))
         .collect();
+    let unheard: Vec<_> = desired
+        .iter()
+        .filter_map(|app| app.volume_home_unheard.as_ref().map(|home| (app, home)))
+        .collect();
     let failed: Vec<_> = desired
         .iter()
         .filter_map(|app| app.rollout_failed.as_ref().map(|failure| (app, failure)))
@@ -614,11 +637,11 @@ pub fn render_instances(
             None => short.push((app, shortfall)),
         }
     }
-    let refused: Vec<_> = statuses
+    let troubled: Vec<_> = statuses
         .iter()
-        .filter_map(|row| row.instance.reason.as_ref().map(|reason| (row, reason)))
+        .filter_map(|row| trouble(row).map(|trouble| (row, trouble)))
         .collect();
-    // #2114: a standby copy older than its window, or none at all.
+    // #2114: a late standby copy, or none at all.
     let standbys: Vec<_> = desired
         .iter()
         .filter_map(|app| app.standby.as_ref().map(|standby| (app, standby)))
@@ -627,19 +650,20 @@ pub fn render_instances(
     if !standbys.is_empty()
         || !blocked.is_empty()
         || !waiting.is_empty()
+        || !unheard.is_empty()
         || !failed.is_empty()
         || !short.is_empty()
         || !unknown.is_empty()
-        || !refused.is_empty()
+        || !troubled.is_empty()
     {
         output.push('\n');
     }
-    // #881: the runtime refused the launch, so waiting won't start it.
-    for (row, reason) in refused {
+    // #881: a refused launch won't start by waiting; an exited one may.
+    for (row, trouble) in troubled {
         let _ = writeln!(
             output,
-            "{} ({}, namespace {}) failed on {}: {reason}",
-            row.instance.id, row.instance.app_name, row.instance.namespace, row.node
+            "{} ({}, namespace {}) {trouble}",
+            row.instance.id, row.instance.app_name, row.instance.namespace
         );
     }
     for (app, reason) in blocked {
@@ -655,6 +679,16 @@ pub fn render_instances(
             output,
             "{} (namespace {}) waits for {home}, which holds its volume and is out of the cluster",
             app.app, app.namespace
+        );
+    }
+    // #3454: the node is back, but hasn't told the leader its labels.
+    for (app, home) in unheard {
+        let _ = writeln!(
+            output,
+            "{} (namespace {}) waits for {}",
+            app.app,
+            app.namespace,
+            home.describe()
         );
     }
     // #692: the leader won't try this spec again until a different one is applied.
@@ -782,6 +816,7 @@ mod tests {
 
     fn evidence(app: &str, replicas: u32) -> DesiredAppEvidence {
         DesiredAppEvidence {
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: app.to_string(),
@@ -793,6 +828,7 @@ mod tests {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -1112,6 +1148,9 @@ mod tests {
                 limit_seconds,
                 probe: "exec pg_isready -q".to_string(),
                 last_failure: last_failure.map(str::to_string),
+                failing_seconds: None,
+                failed_probes: 0,
+                max_failed_probes: None,
                 withdrawals_last_hour: flips,
             })
         };
@@ -1231,6 +1270,7 @@ mod tests {
     fn instances_name_a_volume_app_waiting_for_its_home_node() {
         let waiting = DesiredAppEvidence {
             volume_home_away: Some("node-2".to_string()),
+            volume_home_unheard: None,
             ..evidence("db", 1)
         };
         let output = render_instances(&[], &[evidence("fine", 1), waiting], &Instances::default());
@@ -1242,7 +1282,30 @@ mod tests {
         );
     }
 
-    /// #2114: a standby copy past its window, or no standby at all, is a
+    /// #3454: one waiting to hear its home's labels says that.
+    #[test]
+    fn instances_name_a_volume_app_waiting_for_its_homes_labels() {
+        let waiting = DesiredAppEvidence {
+            volume_home_unheard: Some(crate::bun::diagnostics::UnheardVolumeHome {
+                node: "node-2".to_string(),
+                for_secs: 4,
+            }),
+            ..evidence("db", 1)
+        };
+        let waiting = std::slice::from_ref(&waiting);
+        let output = render_instances(&[], waiting, &Instances::default());
+        let why =
+            "waits for node-2, which holds its volume, to say which labels it has (4 s so far)";
+        assert_eq!(
+            output,
+            format!("no instances\n\ndb (namespace prod) {why}\n")
+        );
+        let rows = rollup(waiting, &Instances::default());
+        let table = render_apps(&rows, waiting);
+        assert!(table.contains(why), "{table}");
+    }
+
+    /// #2114: a late standby copy, or no standby at all, is a
     /// note under both tables; a current one isn't.
     #[test]
     fn a_stale_or_lost_standby_is_a_note_and_a_current_one_is_not() {
@@ -1258,6 +1321,9 @@ mod tests {
                 new_volume: None,
                 withheld: None,
                 failover_stuck: None,
+                home_silent_secs: None,
+                whole_copy: None,
+                no_failover: None,
             }),
             ..evidence("db", 1)
         };
@@ -1265,13 +1331,13 @@ mod tests {
         let output = render_instances(&[], std::slice::from_ref(&stale), &Instances::default());
         assert!(
             output.contains(
-                "db (namespace prod) standby on node-2, copy 6m 40s old, older than its window \
+                "db (namespace prod) standby on node-2, copy 6m 40s old, too old to fail over by itself \
                  (max_loss 5m)"
             ),
             "{output}"
         );
         let rows = rollup(std::slice::from_ref(&stale), &Instances::default());
-        assert!(render_apps(&rows, &[stale]).contains("older than its window"));
+        assert!(render_apps(&rows, &[stale]).contains("too old to fail over by itself"));
         let current = with(crate::standby::StandbyState::Current, Some(10));
         let output = render_instances(&[], &[current], &Instances::default());
         assert_eq!(output, "no instances\n"); // Review of #3288: a slow first copy is a note too.
@@ -1434,6 +1500,55 @@ mod tests {
         assert_eq!(
             rows[0].reason.as_deref(),
             Some("default__ghost-0 failed on node-1: binary not found: /opt/ghost/server")
+        );
+    }
+
+    /// #3444: an instance whose process exited is starting again. It launched,
+    /// so the instance table doesn't say that it failed.
+    #[test]
+    fn instances_say_that_one_that_exited_is_starting_again() {
+        let mut row = instance("node-1", "web", 0, "starting");
+        row.instance.id = "default__web-0".to_string();
+        row.instance.namespace = "default".to_string();
+        row.instance.reason = Some("exited with code 1".to_string());
+        let output = render_instances(&[row], &[], &Instances::default());
+        assert!(
+            output.ends_with(
+                "\ndefault__web-0 (web, namespace default) exited with code 1 on node-1 \
+                 and is starting again\n"
+            ),
+            "{output}"
+        );
+    }
+
+    /// #3444: so does the app's row. One that can't launch needs somebody,
+    /// so it's named before one that's starting again.
+    #[test]
+    fn an_apps_row_says_that_an_exited_instance_is_starting_again() {
+        let mut exited = instance("node-1", "web", 0, "stopped");
+        exited.instance.reason = Some("exited with code 1".to_string());
+        let mut failed = instance("node-2", "web", 1, "failed");
+        failed.instance.reason = Some("binary not found: /opt/web".to_string());
+        let why = |rows: Vec<ClusterInstanceStatus>| {
+            let instances = Instances {
+                rows,
+                ..Instances::default()
+            };
+            rollup(&[evidence("web", 2)], &instances)[0].reason.clone()
+        };
+        assert_eq!(
+            why(vec![exited.clone()]),
+            Some(format!(
+                "{} exited with code 1 on node-1 and is starting again",
+                exited.instance.id
+            ))
+        );
+        assert_eq!(
+            why(vec![exited, failed.clone()]),
+            Some(format!(
+                "{} failed on node-2: binary not found: /opt/web",
+                failed.instance.id
+            ))
         );
     }
 

@@ -1591,9 +1591,10 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // upgrade retention/boot budgets, reserved-resource parsing, the
     // dns-without-ebpf black hole, and zero-valued metric/log intervals. These
     // checks existed but were never run, so a bad value failed opaquely later.
-    config
-        .validate()
-        .map_err(|e| anyhow::anyhow!("invalid config: {e}"))?;
+    config.validate().map_err(|e| match &cli.config {
+        Some(path) => anyhow::anyhow!("invalid config in {}: {e}", path.display()),
+        None => anyhow::anyhow!("invalid config: {e}"),
+    })?;
     // Log and metric caps must fit the disk they bound (#678).
     let data_filesystem =
         reliaburger::bun::disk_pressure::FilesystemUsage::of(&config.storage.data)
@@ -2231,6 +2232,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             config.storage.volumes.clone(),
             config.storage.snapshots.clone(),
             node_name.clone(),
+            // A node in a cluster snapshots what the leader places on it
+            // (#3367); a Bun on its own, everything it holds.
+            if orchestration.is_some() {
+                reliaburger::bun::snapshot_worker::Membership::Cluster
+            } else {
+                reliaburger::bun::snapshot_worker::Membership::Standalone
+            },
             seal,
             shutdown.clone(),
         ));
@@ -2387,6 +2395,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     reconstruction: config.reconstruction.clone(),
                     stale_node_grace: std::time::Duration::from_secs(
                         config.reporting_tree.stale_node_grace_secs,
+                    ),
+                    report_interval: std::time::Duration::from_secs(
+                        config.reporting_tree.report_interval_secs,
                     ),
                     drain_view: drain_view.clone(),
                     volume_transport: reliaburger::moves::serving::VolumeTransferPolicy::transport(
@@ -2596,6 +2607,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 cluster_http.clone(),
                 Some(data_base.clone()),
                 config.runtime.stop_confirmation_timeout(),
+                Some(Arc::clone(&event_store)),
             );
         }
     }
@@ -3804,6 +3816,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         if restored > 0 {
             reliaburger::diag_stdout!("bun: {restored} firing alert(s) restored");
         }
+        // A restored standby alert whose series this node no longer writes
+        // ends on a 0 at the first collection tick (review of #3364).
+        reliaburger::standby::gauge::remember_written(&node_name, evaluator.firing_series());
         Some(Arc::new(RwLock::new(evaluator)))
     } else {
         None
@@ -5489,6 +5504,13 @@ fn configure_workload_dns(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn no_help_text_cites_an_issue() {
+        use clap::CommandFactory;
+        let found = reliaburger::relish::command_reference::issue_citations(&mut Cli::command());
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    }
 
     #[tokio::test]
     async fn ephemeral_api_port_is_reserved_without_address_reuse() {

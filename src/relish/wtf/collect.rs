@@ -24,11 +24,11 @@ use super::{
     CertificateObservation, ClusterEvidence, CordonObservation, CouncilObservation,
     CpuThrottleObservation, DeployObservation, DiskObservation, Evidence, ExportHoldObservation,
     FaultObservation, GitOpsObservation, HealthObservation, ImageCollectionObservation,
-    IsolationObservation, JobWaitObservation, LatencyObservation, LaunchFailureObservation,
-    LogObservation, MoveFenceObservation, NodeGitOpsDifference, NodeGitOpsUnreadable,
-    NodeIsolation, NodeObservation, OrphanRefusalObservation, OrphanVolumeObservation,
-    RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
-    SidecarObservation, TokenObservation, WtfInputs,
+    IsolationObservation, JobWaitObservation, LastSnapshotFailureObservation, LatencyObservation,
+    LaunchFailureObservation, LogObservation, MoveFenceObservation, MoveTombstoneObservation,
+    NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation, NodeObservation,
+    OrphanRefusalObservation, OrphanVolumeObservation, RegistryObservation, ReplicaObservation,
+    RestartObservation, ServiceObservation, SidecarObservation, TokenObservation, WtfInputs,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -184,6 +184,7 @@ pub async fn collect_with_latency(
         Ok(_) => {
             let status = NodeStatus {
                 unreachable_since_unix_ms: None,
+                labels_unheard: false,
                 node_id: local_node_id,
                 address: client.base_url().to_string(),
                 api_address: None,
@@ -204,6 +205,7 @@ pub async fn collect_with_latency(
         Err(_error) => {
             let status = NodeStatus {
                 unreachable_since_unix_ms: None,
+                labels_unheard: false,
                 node_id: local_node_id,
                 address: client.base_url().to_string(),
                 api_address: None,
@@ -252,6 +254,7 @@ pub async fn collect_with_latency(
         collect_council_evidence(cluster_enabled, &collected, council_result, collected_at);
     let restarts = collect_restarts(&collected, collected_at);
     let orphan_refusals = collect_orphan_refusals(&collected, collected_at);
+    let last_snapshot_failures = collect_last_snapshot_failures(&collected, collected_at);
     let deploys = collect_deploys(&collected, collected_at);
     let isolation = collect_isolation(&desired_result, capabilities_result.as_ref(), collected_at);
     let orphan_volumes = collect_orphan_volumes(&desired_result, &collected, collected_at);
@@ -273,7 +276,7 @@ pub async fn collect_with_latency(
     let gitops = collect_gitops(&endpoints, collected_at).await;
     let acme = if cluster_enabled {
         match bounded("acme status", client.acme_status()).await {
-            Ok(status) => Evidence::available(collected_at, status),
+            Ok(status) => acme_evidence(status, collected_at),
             Err(reason) => Evidence::Unavailable { reason },
         }
     } else {
@@ -322,14 +325,20 @@ pub async fn collect_with_latency(
         // A standalone node has no other node to lose.
         Evidence::available(collected_at, Default::default())
     };
-    let moves = if cluster_enabled {
-        match bounded("moves", client.moves()).await {
-            Ok(listing) => Evidence::available(collected_at, listing.moves),
-            Err(reason) => Evidence::Unavailable { reason },
-        }
+    // One read of the council's moves serves both the tombstones (#3189) and
+    // the copies a move still owes a node.
+    let moves_read = if cluster_enabled {
+        bounded("moves", client.moves())
+            .await
+            .map(|listing| listing.moves)
     } else {
         // Moves live in the council; a standalone node has none.
-        Evidence::available(collected_at, Vec::new())
+        Ok(Vec::new())
+    };
+    let move_tombstones = collect_move_tombstones(&moves_read, &collected, collected_at);
+    let moves = match moves_read {
+        Ok(moves) => Evidence::available(collected_at, moves),
+        Err(reason) => Evidence::Unavailable { reason },
     };
     let recent_logs = collect_logs(client, app, &restarts, collected_at).await;
     let backups = if cluster_enabled {
@@ -352,6 +361,7 @@ pub async fn collect_with_latency(
             export_holds: local.export_holds,
             image_collection: local.image_collection,
             orphan_volumes,
+            move_tombstones,
             move_fence: local.move_fence,
             archiving_nodes: local.archiving_nodes,
             certificates: local.certificates,
@@ -377,6 +387,7 @@ pub async fn collect_with_latency(
             cpu_throttling: local.cpu_throttling,
             recent_logs,
             orphan_refusals,
+            last_snapshot_failures,
         },
     };
     Ok((inputs, local.latency))
@@ -586,6 +597,110 @@ fn collect_orphan_volumes(
     builder.finish(observed_at)
 }
 
+/// Every node's move tombstones whose move didn't complete (#3189): the
+/// council's record of the move says it was released or needs recovery.
+/// Each says what kind of move set it aside, since a failover's or a
+/// restore's may hold writes the new copy doesn't have.
+///
+/// A tombstone whose move the council no longer lists can't be judged from
+/// here (only its node's ledger knows), so it isn't evidence. Nor is one
+/// part-way through removal, which `volume-orphaned` reports.
+fn collect_move_tombstones(
+    moves: &Result<Vec<crate::moves::MoveRecord>, String>,
+    collected: &[NodeCollection],
+    observed_at: u64,
+) -> Evidence<Vec<MoveTombstoneObservation>> {
+    use crate::moves::tombstones::TombstoneName;
+    let mut builder = EvidenceBuilder::default();
+    let mut unjudged = Vec::new();
+    for node in collected {
+        let volumes = match &node.volumes {
+            Ok(volumes) => volumes,
+            Err(error) => {
+                builder.unavailable(format!("node {}: {error}", node.node_id));
+                continue;
+            }
+        };
+        for volume in volumes.volumes.iter().filter(|volume| !volume.retiring) {
+            let Some(name) = TombstoneName::parse(&volume.path) else {
+                continue;
+            };
+            let moves = match moves {
+                Ok(moves) => moves,
+                Err(_) => {
+                    unjudged.push(format!(
+                        "{} of {}/{} on {}",
+                        volume.path, volume.namespace, volume.app, volumes.node
+                    ));
+                    continue;
+                }
+            };
+            // A data directory that came from another cluster can hold a
+            // tombstone whose id is some other move's here.
+            let record = moves.iter().find(|record| {
+                record.id == name.id
+                    && record.epoch == name.epoch
+                    && record.source.0 == volumes.node
+                    && record.replica.app.name == volume.app
+                    && record.replica.app.namespace == volume.namespace
+            });
+            let Some(record) = record else {
+                continue;
+            };
+            if !matches!(
+                record.phase,
+                crate::moves::MovePhase::Released | crate::moves::MovePhase::RecoveryRequired
+            ) {
+                continue;
+            }
+            // A failover's tombstone may hold writes the failover lost,
+            // so it's one if either source says so. The node's ledger
+            // (`volume.tombstone`, #3353) is the authority: it's what
+            // makes the node keep the tombstone. But it's `None` until
+            // the node has read its ledger, and a ledger entry written
+            // without the flag reads as a move's, so the council's record
+            // backs it up. Only the record tells a restore from a cold
+            // move: the ledger files both under `Move`.
+            let mode = match volume.tombstone {
+                Some(crate::moves::tombstones::TombstoneOrigin::Failover) => {
+                    crate::moves::MoveMode::Failover
+                }
+                Some(crate::moves::tombstones::TombstoneOrigin::Move) | None => record.mode,
+            };
+            builder.values.push(MoveTombstoneObservation {
+                node_id: volumes.node.clone(),
+                namespace: volume.namespace.clone(),
+                app: volume.app.clone(),
+                ordinal: record.replica.ordinal,
+                path: volume.path.clone(),
+                disk_bytes: volume.disk_bytes,
+                move_id: record.id,
+                phase: record.phase,
+                target: record.target.0.clone(),
+                mode,
+                reason: record.reason.clone(),
+            });
+        }
+    }
+    if let (Err(reason), false) = (moves, unjudged.is_empty()) {
+        return Evidence::Unavailable {
+            reason: format!(
+                "{reason}, so nothing says whether the move of {} completed",
+                unjudged.join(", ")
+            ),
+        };
+    }
+    builder.values.sort_by(|left, right| {
+        (&left.node_id, &left.namespace, &left.app, &left.path).cmp(&(
+            &right.node_id,
+            &right.namespace,
+            &right.app,
+            &right.path,
+        ))
+    });
+    builder.finish(observed_at)
+}
+
 fn collect_builds(
     collected: &[NodeCollection],
     observed_at: u64,
@@ -770,6 +885,62 @@ fn collect_orphan_refusals(
     )
 }
 
+/// The stopped apps whose last snapshot each node gave up on, and that
+/// still stand (#3367): the event stays the record until a later one on the
+/// same node says the app deployed there again, so its schedule takes it, or
+/// that somebody snapshotted or removed its volumes. Compared by the node's
+/// sequence number, as refusals are.
+fn collect_last_snapshot_failures(
+    collected: &[NodeCollection],
+    observed_at: u64,
+) -> Evidence<Vec<LastSnapshotFailureObservation>> {
+    let mut builder = EvidenceBuilder::default();
+    for node in collected {
+        let events = match &node.events {
+            Ok(events) => events,
+            Err(error) => {
+                builder.unavailable(format!("node {}: {error}", node.node_id));
+                continue;
+            }
+        };
+        for failure in events.iter().filter(|event| {
+            event.kind == EventKind::Stop
+                && event
+                    .details
+                    .get(crate::bun::last_snapshot::EVENT_DETAIL)
+                    .is_some_and(|state| state == "failed")
+        }) {
+            let (Some(app), Some(namespace)) = (&failure.app, &failure.namespace) else {
+                continue;
+            };
+            let settled = events.iter().any(|later| {
+                later.sequence > failure.sequence
+                    && later.app.as_ref() == Some(app)
+                    && later.namespace.as_ref() == Some(namespace)
+                    && (later.kind == EventKind::Deploy
+                        || matches!(
+                            later.action.as_deref(),
+                            Some("snapshot.created" | "volume.removed")
+                        ))
+            });
+            if settled {
+                continue;
+            }
+            builder.values.push(LastSnapshotFailureObservation {
+                node: failure.node.clone().unwrap_or_else(|| node.node_id.clone()),
+                app: app.clone(),
+                namespace: namespace.clone(),
+                error: failure.details.get("error").cloned().unwrap_or_default(),
+                timestamp: failure.timestamp,
+            });
+        }
+    }
+    builder.finish_with_caveat(
+        observed_at,
+        "failures are held in node-local, bounded, non-durable event rings",
+    )
+}
+
 /// Whether a node's events may have lost restarts from the crash-loop window.
 ///
 /// A response below [`EVENT_LIMIT`] holds everything the ring still has. A
@@ -921,6 +1092,7 @@ fn collect_replicas(
         .map(|desired| {
             let mut running = BTreeMap::new();
             let mut launch_failures = Vec::new();
+            let mut exited = Vec::new();
             let mut refused_sidecars = Vec::new();
             let mut crashing_sidecars = Vec::new();
             let mut down_sidecars = Vec::new();
@@ -1008,21 +1180,25 @@ fn collect_replicas(
                         None => {}
                     }
                 }
-                launch_failures.extend(
-                    instances
-                        .iter()
-                        .filter(|instance| {
-                            instance.app_name == desired.app
-                                && instance.namespace == desired.namespace
-                        })
-                        .filter_map(|instance| {
-                            Some(LaunchFailureObservation {
-                                node: node.node_id.clone(),
-                                instance: instance.id.clone(),
-                                reason: instance.reason.clone()?,
-                            })
-                        }),
-                );
+                // A `failed` instance's reason is a launch the runtime
+                // refused; any other's is how its process ended (#3444).
+                for instance in instances.iter().filter(|instance| {
+                    instance.app_name == desired.app && instance.namespace == desired.namespace
+                }) {
+                    let Some(reason) = instance.reason.clone() else {
+                        continue;
+                    };
+                    let observed = LaunchFailureObservation {
+                        node: node.node_id.clone(),
+                        instance: instance.id.clone(),
+                        reason,
+                    };
+                    if instance.state == "failed" {
+                        launch_failures.push(observed);
+                    } else {
+                        exited.push(observed);
+                    }
+                }
                 let count = instances
                     .iter()
                     .filter(|instance| {
@@ -1047,11 +1223,13 @@ fn collect_replicas(
                 unanswered: unanswered.clone(),
                 blocked: desired.blocked.as_ref().map(ToString::to_string),
                 volume_home_away: desired.volume_home_away.clone(),
+                volume_home_unheard: desired.volume_home_unheard.clone(),
                 volume_held_on: desired.volume_held_on.clone(),
                 unschedulable: desired.unschedulable,
                 rollout_failed: desired.rollout_failed.clone(),
                 rollout_waiting_on: desired.rollout_waiting_on.clone(),
                 launch_failures,
+                exited,
                 refused_sidecars,
                 crashing_sidecars,
                 down_sidecars,
@@ -1654,6 +1832,43 @@ fn collect_registry(
     builder.finish(observed_at)
 }
 
+/// The `gitops` row's reason when the answer was trimmed for a token scoped
+/// to some apps or namespaces.
+pub(crate) const GITOPS_NEEDS_UNSCOPED: &str = "GitOps needs an unscoped token";
+
+/// Whether `status` leaves out a cluster configuration the answering node
+/// knows of: it compared its own `[gitops]` with one. That's the answer a
+/// token scoped to some apps or namespaces gets.
+pub(crate) fn gitops_hidden(status: &crate::lettuce::types::GitOpsStatus) -> bool {
+    use crate::lettuce::types::LocalConfigCheck;
+    status.config.is_none()
+        && matches!(
+            status.local,
+            LocalConfigCheck::NoLocalConfig
+                | LocalConfigCheck::Matches
+                | LocalConfigCheck::Differs { .. }
+                | LocalConfigCheck::Unreadable { .. }
+        )
+}
+
+/// The ACME evidence in `status`. Hosts with no settings is the answer a
+/// token scoped to some apps or namespaces gets: its own hosts, without the
+/// account. The hosts are still judged, and the check can't say the
+/// account is well.
+pub(crate) fn acme_evidence(
+    status: crate::wrapper::acme::status::AcmeStatus,
+    observed_at: u64,
+) -> Evidence<crate::wrapper::acme::status::AcmeStatus> {
+    if status.settings.is_none() && !status.hosts.is_empty() {
+        return Evidence::Degraded {
+            observed_at,
+            value: status,
+            reason: "the ACME account needs an unscoped token".to_string(),
+        };
+    }
+    Evidence::available(observed_at, status)
+}
+
 /// Ask every node how the cluster's GitOps looks from there (#693).
 ///
 /// The sync warnings live in Raft, so any node's answer carries them. Each
@@ -1673,6 +1888,7 @@ async fn collect_gitops(
     .await;
     let mut value = GitOpsObservation::default();
     let mut answered = false;
+    let mut hidden = false;
     let mut missing = Vec::new();
     for (node_id, status) in answers {
         let status = match status {
@@ -1690,6 +1906,7 @@ async fn collect_gitops(
                 .unwrap_or_default();
         }
         answered = true;
+        hidden |= gitops_hidden(&status);
         value.configured |= status.config.is_some();
         match status.local {
             crate::lettuce::types::LocalConfigCheck::Differs { fields } => {
@@ -1708,6 +1925,13 @@ async fn collect_gitops(
     if !answered {
         return Evidence::Unavailable {
             reason: missing.join("; "),
+        };
+    }
+    // No node sent the configuration and one of them knows there is one:
+    // the token is scoped, and the warnings weren't sent either.
+    if hidden && !value.configured {
+        return Evidence::Unavailable {
+            reason: GITOPS_NEEDS_UNSCOPED.to_string(),
         };
     }
     if missing.is_empty() {
@@ -1907,6 +2131,73 @@ fn sidecar_trouble(sidecar: &crate::bun::agent::SidecarStatus) -> Option<Sidecar
 
 #[cfg(test)]
 mod tests {
+    /// An answer with its settings means the whole ACME state was read; so
+    /// does one with no hosts, which a cluster without ACME gives. Hosts
+    /// without settings is what a scoped token gets.
+    #[test]
+    fn an_acme_answer_without_settings_but_with_hosts_is_degraded() {
+        use crate::wrapper::acme::status::{AcmeHostReport, AcmeSettingsView, AcmeStatus};
+        let host = AcmeHostReport {
+            host: "shop.example.com".to_string(),
+            routed: true,
+            certificate: None,
+            failing: None,
+        };
+        let whole = AcmeStatus {
+            settings: Some(AcmeSettingsView {
+                directory: "https://ca.example/dir".to_string(),
+                contact: "ops@example.com".to_string(),
+                extra_roots: false,
+            }),
+            hosts: vec![host.clone()],
+            ..AcmeStatus::default()
+        };
+        assert_eq!(super::acme_evidence(whole, 1).unknown_reason(), None);
+        assert_eq!(
+            super::acme_evidence(AcmeStatus::default(), 1).unknown_reason(),
+            None
+        );
+        let trimmed = AcmeStatus {
+            hosts: vec![host],
+            ..AcmeStatus::default()
+        };
+        assert_eq!(
+            super::acme_evidence(trimmed, 1).unknown_reason(),
+            Some("the ACME account needs an unscoped token")
+        );
+    }
+
+    /// A node that compared its own `[gitops]` with the cluster's knows
+    /// there is a cluster configuration. An answer from it without one was
+    /// trimmed for a scoped token.
+    #[test]
+    fn a_gitops_answer_is_hidden_when_the_node_saw_a_configuration_it_doesnt_send() {
+        use crate::lettuce::types::{GitOpsConfig, GitOpsStatus, LocalConfigCheck};
+        let answer = |config: bool, local: LocalConfigCheck| GitOpsStatus {
+            config: config
+                .then(|| toml::from_str::<GitOpsConfig>("repo = \"https://git/x.git\"").unwrap()),
+            local,
+            ..GitOpsStatus::default()
+        };
+        for local in [
+            LocalConfigCheck::NoLocalConfig,
+            LocalConfigCheck::Matches,
+            LocalConfigCheck::Differs { fields: Vec::new() },
+            LocalConfigCheck::Unreadable {
+                reason: String::new(),
+            },
+        ] {
+            assert!(
+                super::gitops_hidden(&answer(false, local.clone())),
+                "{local:?}"
+            );
+            assert!(!super::gitops_hidden(&answer(true, local)));
+        }
+        for local in [LocalConfigCheck::NoClusterConfig, LocalConfigCheck::Unknown] {
+            assert!(!super::gitops_hidden(&answer(false, local)));
+        }
+    }
+
     /// #1315: every sidecar `relish status` counts as down beside a running
     /// instance is named by `wtf`: a crash loop from three restarts, the
     /// rest as down. Running, starting and stopped ones aren't trouble.
@@ -1953,6 +2244,7 @@ mod tests {
     fn node(address: &str) -> NodeStatus {
         NodeStatus {
             unreachable_since_unix_ms: None,
+            labels_unheard: false,
             node_id: "node-1".to_string(),
             address: address.to_string(),
             api_address: None,
@@ -2014,6 +2306,7 @@ mod tests {
         let evidence = collect_services(
             Ok(vec![crate::bun::diagnostics::DesiredAppEvidence {
                 drain_waiting: Vec::new(),
+                force_stopped_on: Vec::new(),
                 moving_copies: Vec::new(),
                 owner: None,
                 app: "api".to_string(),
@@ -2025,6 +2318,7 @@ mod tests {
                 volume_held_on: Vec::new(),
                 blocked: None,
                 volume_home_away: None,
+                volume_home_unheard: None,
                 unschedulable: None,
                 volume_homes: Vec::new(),
                 managed_volumes: Vec::new(),
@@ -2256,6 +2550,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let member = |node_id: &str, is_leader: bool| NodeStatus {
             unreachable_since_unix_ms: None,
+            labels_unheard: false,
             node_id: node_id.into(),
             address: address.to_string(),
             api_address: Some(address),
@@ -2559,6 +2854,7 @@ mod tests {
         ];
         let db = crate::bun::diagnostics::DesiredAppEvidence {
             drain_waiting: Vec::new(),
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             app: "db".into(),
             namespace: "prod".into(),
@@ -2569,6 +2865,7 @@ mod tests {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             volume_homes: vec!["node-1".into()],
             managed_volumes: vec!["/data".into()],
@@ -2604,6 +2901,273 @@ mod tests {
             collect_orphan_volumes(&Err("no leader".into()), &collected, 10),
             Evidence::Unavailable { .. }
         ));
+    }
+
+    fn node_with_volumes(
+        name: &str,
+        volumes: Result<Vec<crate::grill::volume::ManagedVolumeRecord>, String>,
+    ) -> NodeCollection {
+        NodeCollection {
+            node_id: name.to_string(),
+            reachable: true,
+            diagnostics: Err("unused".to_string()),
+            events: Err("unused".to_string()),
+            deploys: Err("unused".to_string()),
+            alerts: Err("unused".to_string()),
+            faults: Err("unused".to_string()),
+            instances: Err("unused".to_string()),
+            version: Err("unused".into()),
+            council: Err("unused".into()),
+            volumes: volumes.map(|volumes| crate::bun::volume_retirement::NodeVolumes {
+                node: name.to_string(),
+                volumes,
+            }),
+        }
+    }
+
+    fn tombstone_record(app: &str, path: &str) -> crate::grill::volume::ManagedVolumeRecord {
+        crate::grill::volume::ManagedVolumeRecord {
+            namespace: "prod".into(),
+            app: app.into(),
+            path: path.into(),
+            backend: crate::grill::btrfs::VolumeBackend::Plain,
+            size_limit_bytes: None,
+            disk_bytes: 4096,
+            retiring: false,
+            owed_copy: None,
+            tombstone: None,
+        }
+    }
+
+    /// A move of `prod/<app>` replica 0 from `node-1` to `node-2` at epoch
+    /// 2, in `phase`.
+    fn move_record(id: u64, app: &str, phase: crate::moves::MovePhase) -> crate::moves::MoveRecord {
+        crate::moves::MoveRecord {
+            id: crate::moves::MoveId(id),
+            replica: crate::moves::Replica {
+                app: crate::meat::types::AppId::new(app, "prod"),
+                ordinal: 0,
+            },
+            source: crate::meat::NodeId::new("node-1"),
+            target: crate::meat::NodeId::new("node-2"),
+            mode: Default::default(),
+            epoch: 2,
+            spec_fingerprint: "f".into(),
+            phase,
+            carries_volumes: true,
+            volumes: vec!["/data".into()],
+            sized_volumes: false,
+            requested_by: "alice".into(),
+            cause: Default::default(),
+            requested_at_unix_ms: 1,
+            changed_at_unix_ms: 2,
+            imported_bytes: 0,
+            imported_entries: 0,
+            transfer: None,
+            reason: Some("target node-2 was lost".into()),
+            restore: None,
+            stopped_in: None,
+            failover: None,
+        }
+    }
+
+    /// #3189: a tombstone becomes evidence only when the council's record
+    /// of its move says the move was released or needs recovery. One whose
+    /// move completed goes by itself in a day, one whose move is still
+    /// finishing isn't decided, and one whose record the council no longer
+    /// keeps, or whose record is another replica's move with the same id
+    /// (a data directory from another cluster), can't be judged.
+    #[test]
+    fn only_tombstones_of_moves_that_did_not_complete_reach_wtf() {
+        use crate::moves::MovePhase;
+        let collected = vec![
+            node_with_volumes(
+                "node-1",
+                Ok(vec![
+                    tombstone_record("db", "/data"),
+                    tombstone_record("db", "/data.move-tombstone-m4-e2"),
+                    tombstone_record("cache", "/data.move-tombstone-m5-e2"),
+                    tombstone_record("done", "/data.move-tombstone-m6-e2"),
+                    tombstone_record("going", "/data.move-tombstone-m7-e2"),
+                    tombstone_record("old", "/data.move-tombstone-m1-e2"),
+                    tombstone_record("other", "/data.move-tombstone-m8-e2"),
+                    tombstone_record("epoch", "/data.move-tombstone-m9-e1"),
+                    tombstone_record("orphan", "/data.move-orphan-m10"),
+                    crate::grill::volume::ManagedVolumeRecord {
+                        retiring: true,
+                        ..tombstone_record("leaving", "/data.move-tombstone-m11-e2")
+                    },
+                ]),
+            ),
+            // The move's target holds no tombstone of it, whatever a
+            // directory there is called.
+            node_with_volumes(
+                "node-2",
+                Ok(vec![tombstone_record("db", "/data.move-tombstone-m4-e2")]),
+            ),
+        ];
+        let moves = Ok(vec![
+            move_record(4, "db", MovePhase::Released),
+            move_record(5, "cache", MovePhase::RecoveryRequired),
+            move_record(6, "done", MovePhase::Completed),
+            move_record(7, "going", MovePhase::SourceIndependent),
+            move_record(8, "another", MovePhase::Released),
+            move_record(9, "epoch", MovePhase::Released),
+            move_record(10, "orphan", MovePhase::Released),
+            move_record(11, "leaving", MovePhase::Released),
+        ]);
+
+        let evidence = collect_move_tombstones(&moves, &collected, 10);
+
+        let Evidence::Available { value, .. } = evidence else {
+            panic!("expected available evidence, got {evidence:?}");
+        };
+        assert_eq!(
+            value,
+            [
+                MoveTombstoneObservation {
+                    node_id: "node-1".into(),
+                    namespace: "prod".into(),
+                    app: "cache".into(),
+                    ordinal: 0,
+                    path: "/data.move-tombstone-m5-e2".into(),
+                    disk_bytes: 4096,
+                    move_id: crate::moves::MoveId(5),
+                    phase: MovePhase::RecoveryRequired,
+                    target: "node-2".into(),
+                    mode: crate::moves::MoveMode::Cold,
+                    reason: Some("target node-2 was lost".into()),
+                },
+                MoveTombstoneObservation {
+                    node_id: "node-1".into(),
+                    namespace: "prod".into(),
+                    app: "db".into(),
+                    ordinal: 0,
+                    path: "/data.move-tombstone-m4-e2".into(),
+                    disk_bytes: 4096,
+                    move_id: crate::moves::MoveId(4),
+                    phase: MovePhase::Released,
+                    target: "node-2".into(),
+                    mode: crate::moves::MoveMode::Cold,
+                    reason: Some("target node-2 was lost".into()),
+                },
+            ]
+        );
+    }
+
+    /// The mode `collect_move_tombstones` gives the one tombstone of move
+    /// 4, whose record says `mode` and whose node's ledger says `origin`.
+    fn collected_mode(
+        mode: crate::moves::MoveMode,
+        origin: Option<crate::moves::tombstones::TombstoneOrigin>,
+    ) -> crate::moves::MoveMode {
+        let collected = vec![node_with_volumes(
+            "node-1",
+            Ok(vec![crate::grill::volume::ManagedVolumeRecord {
+                tombstone: origin,
+                ..tombstone_record("db", "/data.move-tombstone-m4-e2")
+            }]),
+        )];
+        let moves = Ok(vec![crate::moves::MoveRecord {
+            mode,
+            ..move_record(4, "db", crate::moves::MovePhase::Released)
+        }]);
+        let Evidence::Available { value, .. } = collect_move_tombstones(&moves, &collected, 10)
+        else {
+            panic!("expected available evidence");
+        };
+        assert_eq!(value.len(), 1);
+        value[0].mode
+    }
+
+    /// #3189 review: a cold move's tombstone reads as one, whether or not
+    /// the node's ledger has said what set it aside.
+    #[test]
+    fn a_cold_moves_tombstone_is_collected_as_a_cold_moves() {
+        use crate::moves::{MoveMode, tombstones::TombstoneOrigin};
+        assert_eq!(collected_mode(MoveMode::Cold, None), MoveMode::Cold);
+        assert_eq!(
+            collected_mode(MoveMode::Cold, Some(TombstoneOrigin::Move)),
+            MoveMode::Cold
+        );
+    }
+
+    /// #3189 review: a failover's tombstone may hold writes the failover
+    /// lost, so it's a failover's if either source says so: the node's
+    /// ledger, which is what keeps it, or the council's record, when the
+    /// node hasn't read its ledger or it predates the ledger's flag.
+    #[test]
+    fn a_failovers_tombstone_is_collected_as_a_failovers_from_either_source() {
+        use crate::moves::{MoveMode, tombstones::TombstoneOrigin};
+        assert_eq!(collected_mode(MoveMode::Failover, None), MoveMode::Failover);
+        assert_eq!(
+            collected_mode(MoveMode::Failover, Some(TombstoneOrigin::Failover)),
+            MoveMode::Failover
+        );
+        assert_eq!(
+            collected_mode(MoveMode::Failover, Some(TombstoneOrigin::Move)),
+            MoveMode::Failover
+        );
+        assert_eq!(
+            collected_mode(MoveMode::Cold, Some(TombstoneOrigin::Failover)),
+            MoveMode::Failover
+        );
+    }
+
+    /// #3189 review: only the council's record tells a restore from a cold
+    /// move, since the node's ledger files both under "move".
+    #[test]
+    fn a_restores_tombstone_is_collected_as_a_restores() {
+        use crate::moves::{MoveMode, tombstones::TombstoneOrigin};
+        assert_eq!(collected_mode(MoveMode::Restore, None), MoveMode::Restore);
+        assert_eq!(
+            collected_mode(MoveMode::Restore, Some(TombstoneOrigin::Move)),
+            MoveMode::Restore
+        );
+    }
+
+    /// #3189: without the council's moves a tombstone can't be judged, so
+    /// the evidence is unknown and names the tombstones; with no tombstone
+    /// anywhere the moves aren't needed. A node that didn't list its
+    /// volumes degrades it.
+    #[test]
+    fn tombstones_are_unknown_without_the_moves_and_degraded_without_a_node() {
+        use crate::moves::MovePhase;
+        let holder = || {
+            node_with_volumes(
+                "node-1",
+                Ok(vec![tombstone_record("db", "/data.move-tombstone-m4-e2")]),
+            )
+        };
+        let no_moves = Err("moves: timed out after 5s".to_string());
+
+        let evidence = collect_move_tombstones(&no_moves, &[holder()], 10);
+        let Evidence::Unavailable { reason } = evidence else {
+            panic!("expected unavailable evidence, got {evidence:?}");
+        };
+        assert_eq!(
+            reason,
+            "moves: timed out after 5s, so nothing says whether the move of \
+             /data.move-tombstone-m4-e2 of prod/db on node-1 completed"
+        );
+
+        let plain = node_with_volumes("node-1", Ok(vec![tombstone_record("db", "/data")]));
+        assert_eq!(
+            collect_move_tombstones(&no_moves, &[plain], 10),
+            Evidence::available(10, Vec::new())
+        );
+
+        let silent = node_with_volumes("node-3", Err("volumes: timed out".into()));
+        let evidence = collect_move_tombstones(
+            &Ok(vec![move_record(4, "db", MovePhase::Released)]),
+            &[holder(), silent],
+            10,
+        );
+        let Evidence::Degraded { value, reason, .. } = evidence else {
+            panic!("expected degraded evidence, got {evidence:?}");
+        };
+        assert_eq!(value.len(), 1);
+        assert_eq!(reason, "node node-3: volumes: timed out");
     }
 
     /// Bun records a restart's instance as the decision's `instance`
@@ -2700,6 +3264,7 @@ mod tests {
         }];
         let desired = Ok(vec![crate::bun::diagnostics::DesiredAppEvidence {
             drain_waiting: Vec::new(),
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: "web".to_string(),
@@ -2711,6 +3276,7 @@ mod tests {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             volume_homes: Vec::new(),
             managed_volumes: Vec::new(),
@@ -2734,6 +3300,51 @@ mod tests {
             .unwrap_or_else(|| panic!("no crashloop finding: {report:?}"));
         assert_eq!(finding.title, "app web/default restarted repeatedly");
         assert!(finding.details[0].contains("5 restarts that name no instance"));
+    }
+
+    /// #3444: an app whose process keeps exiting isn't ready and hasn't
+    /// failed to launch. `wtf` says how it ended, and doesn't advise
+    /// installing a binary that's there.
+    #[test]
+    fn a_short_app_says_how_its_instance_exited() {
+        use super::super::diagnose::tests::{NOW, healthy_inputs};
+        let mut node = node_with_events(Vec::new());
+        node.instances = Ok(serde_json::from_value(serde_json::json!([{
+            "id": "default__web-0", "app_name": "web", "namespace": "default",
+            "state": "starting", "restart_count": 1, "host_port": 30000,
+            "pid": 4121, "reason": "exited with code 1"
+        }]))
+        .unwrap());
+        let name = node.node_id.clone();
+        let desired = Ok(serde_json::from_value(serde_json::json!([{
+            "app": "web", "namespace": "default", "desired_replicas": 1,
+            "scheduled_replicas": 1, "placements": { name.clone(): 1 }
+        }]))
+        .unwrap());
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = collect_replicas(&desired, &[node], None, NOW);
+
+        let report = crate::relish::wtf::diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "under-replicated")
+            .unwrap_or_else(|| panic!("no under-replicated finding: {report:?}"));
+        assert!(
+            finding
+                .details
+                .contains(&format!("default__web-0 on {name} exited with code 1")),
+            "{:?}",
+            finding.details
+        );
+        assert!(
+            !report
+                .critical
+                .iter()
+                .any(|finding| finding.id == "launch-failed"),
+            "{report:?}"
+        );
     }
 
     /// A node's collection whose only answered source is its event ring.
@@ -2849,6 +3460,77 @@ mod tests {
 
         assert!(evidence.value().is_none(), "{evidence:?}");
         assert!(evidence.unknown_reason().unwrap().contains("busy-1"));
+    }
+
+    /// #3367 review: a last snapshot the node gave up on stands until the app
+    /// starts there again, where the schedule takes it, or somebody takes a
+    /// snapshot by hand. Another app's events, and a stop that took its
+    /// snapshot, say nothing about it.
+    #[test]
+    fn a_failed_last_snapshot_stands_until_the_app_starts_or_is_snapshotted() {
+        use crate::bun::events::{AuditEvent, EventSeverity, EventStore};
+        let mut store = EventStore::new();
+        let stop = |store: &mut EventStore, app: &str, failed: bool| {
+            let details = if failed {
+                BTreeMap::from([
+                    ("last_snapshot".to_string(), "failed".to_string()),
+                    ("error".to_string(), "/data: disk full".to_string()),
+                ])
+            } else {
+                BTreeMap::new()
+            };
+            store.record_with_details(
+                100,
+                EventKind::Stop,
+                EventSeverity::Warning,
+                Some(app.to_string()),
+                Some("default".to_string()),
+                Some("busy-1".to_string()),
+                format!("{app} stopped"),
+                details,
+            );
+        };
+        for app in ["db", "restarted", "by-hand"] {
+            stop(&mut store, app, true);
+        }
+        stop(&mut store, "fine", false);
+        store.record(
+            100,
+            EventKind::Deploy,
+            EventSeverity::Info,
+            Some("restarted".to_string()),
+            Some("default".to_string()),
+            None,
+            "deployed".to_string(),
+        );
+        let _ = store.record_audit(AuditEvent {
+            timestamp: 100,
+            kind: EventKind::Operation,
+            severity: EventSeverity::Info,
+            action: "snapshot.created".to_string(),
+            principal: "alice".to_string(),
+            principal_kind: crate::sesame::types::PrincipalKind::Human,
+            app: Some("by-hand".to_string()),
+            namespace: Some("default".to_string()),
+            node: None,
+            source_address: None,
+            details: BTreeMap::new(),
+            message: "snapshot".to_string(),
+        });
+        let collected = vec![node_with_events(store.recent(EVENT_LIMIT, None, None))];
+
+        let evidence = collect_last_snapshot_failures(&collected, 200);
+
+        assert_eq!(
+            evidence.value().unwrap(),
+            &[LastSnapshotFailureObservation {
+                node: "busy-1".into(),
+                app: "db".into(),
+                namespace: "default".into(),
+                error: "/data: disk full".into(),
+                timestamp: 100,
+            }]
+        );
     }
 
     /// A busy node's ring: `filler` job completions at `filler_at`, then five
@@ -3070,6 +3752,7 @@ mod tests {
                     get(move || async move {
                         Json(vec![NodeStatus {
                             unreachable_since_unix_ms: None,
+                            labels_unheard: false,
                             node_id: "node-a".into(),
                             address: address.to_string(),
                             api_address: Some(address),

@@ -43,4 +43,4 @@ path = "/data"
 size = "100Mi"
 
 [app.ex-ledger.standby]
-max_loss = "2m"
+max_loss = "3m"
