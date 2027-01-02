@@ -149,24 +149,28 @@ pub enum CommandName {
     /// `relish status -o json`: not under `relish agent`, but it answers in
     /// the same envelope, so `relish agent schema status` describes it.
     Status,
+    // #2240.
     /// `relish apply --wait -o json`: like `status`, outside `relish agent`
-    /// but in the same envelope (#2240).
+    /// but in the same envelope.
     Apply,
+    // #2815.
     /// `relish exec -o json`: outside `relish agent`, in the same envelope,
-    /// failures too (#2815).
+    /// failures too.
     Exec,
+    // #2574.
     /// `relish setup --ssh MACHINES --remove -o json`: outside `relish
-    /// agent`, in the same envelope (#2574).
+    /// agent`, in the same envelope.
     #[serde(rename = "setup remove")]
     #[value(name = "setup-remove")]
     SetupRemove,
+    // #2557.
     /// `relish setup --ssh MACHINES -o json`: outside `relish agent`, in
-    /// the same envelope, failures too (#2557).
+    /// the same envelope, failures too.
     #[serde(rename = "setup ssh")]
     #[value(name = "setup-ssh")]
     SetupSsh,
     /// `relish local status -o json`, when there's no such cluster: the
-    /// failure is an envelope, so an agent can match `not_found` (#2577).
+    /// failure is an envelope, so an agent can match `not_found`.
     #[serde(rename = "local status")]
     #[value(skip)]
     LocalStatus,
@@ -369,7 +373,8 @@ pub enum ErrorCode {
     Api,
     /// This binary's source doesn't match what the question needs.
     SourceMismatch,
-    /// Building a patched binary failed.
+    /// Building failed: a patched binary, or an image for `relish apply
+    /// --build`.
     BuildFailed,
     /// This command can't run on this operating system.
     UnsupportedPlatform,
@@ -481,6 +486,13 @@ pub struct AgentError {
     /// The lease in the way, for `lease_held`; absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lease: Option<Box<super::lease::LeaseLine>>,
+    /// How far `relish apply --build` got before it failed: the `stages`
+    /// object of its `data`. Absent otherwise.
+    // Left open in the schema, which every command's repeats: `schema apply`
+    // describes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
+    pub stages: Option<Box<crate::relish::apply_build::Stages>>,
 }
 
 impl AgentError {
@@ -493,6 +505,7 @@ impl AgentError {
             status: None,
             hint: None,
             lease: None,
+            stages: None,
         }
     }
 
@@ -570,6 +583,10 @@ impl From<&RelishError> for AgentError {
                 }
                 agent_error
             }
+            // Not what the build printed: that isn't Reliaburger's text.
+            RelishError::BuildFailed { .. } => {
+                AgentError::new(ErrorCode::BuildFailed, "an image build failed")
+            }
             RelishError::PolicyDenied { .. } => AgentError::new(ErrorCode::Forbidden, message),
             RelishError::ChaosRefused(reason) => {
                 use crate::testkit::chaos::RefusalReason;
@@ -644,6 +661,9 @@ pub enum Outcome<T> {
     Failed {
         /// What went wrong.
         error: AgentError,
+        /// Present when `error.stages` holds text Reliaburger didn't write.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        untrusted_notice: Option<super::untrusted::UntrustedNotice>,
     },
 }
 
@@ -693,7 +713,10 @@ impl<T> Envelope<T> {
             command,
             ok: false,
             relish,
-            outcome: Outcome::Failed { error },
+            outcome: Outcome::Failed {
+                error,
+                untrusted_notice: None,
+            },
         }
     }
 
@@ -737,7 +760,7 @@ impl<T> Envelope<T> {
     pub fn exit_status(&self) -> ExitStatus {
         match &self.outcome {
             Outcome::Answered { .. } => ExitStatus::Answered,
-            Outcome::Failed { error } => error.code.exit_status(),
+            Outcome::Failed { error, .. } => error.code.exit_status(),
         }
     }
 }

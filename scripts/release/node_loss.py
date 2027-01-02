@@ -94,6 +94,18 @@ def parse_summary(text):
     return dict(runs=runs, bad=bad, **totals)
 
 
+def complete_to(summary, kept, kept_t):
+    """The latest second at which a copy ending at line `kept`, written at
+    `kept_t`, still held every line of `summary`, the whole ledger. An app
+    that's down writes nothing, so a copy that ends where one run does is
+    complete until the next run's first line, however long that took."""
+    runs = summary["runs"] if summary else []
+    for run, later in zip(runs, runs[1:]):
+        if run["last"] == kept and run["last_t"] == kept_t:
+            return max(kept_t, later["first_t"] - 1)
+    return kept_t
+
+
 def ledger_problems(summary):
     """What's wrong with one ledger, as sentences: lost or repeated lines,
     more than a torn last line, and two writers (a RUN that comes back after

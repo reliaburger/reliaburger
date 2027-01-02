@@ -42,7 +42,11 @@ struct FakeCluster {
     api_reader: String,
     /// A Deployer confined to the `team-a` namespace, a team's chaos token.
     team_a_deployer: String,
+    /// An agent token with the fault grant, confined to `team-a`.
+    team_a_agent: String,
     stop: CancellationToken,
+    /// Each node's log store, deleted with the cluster.
+    _log_dirs: Vec<tempfile::TempDir>,
 }
 
 impl FakeCluster {
@@ -178,6 +182,18 @@ fn spawn_fake_agent(
                 AgentCommand::Status { response } => {
                     let _ = response.send(instances.clone());
                 }
+                AgentCommand::ResolveExecutionLogs {
+                    app_name,
+                    instance,
+                    response,
+                    ..
+                } => {
+                    let _ = response.send(Ok(crate::bun::agent::LogExecutionSelection {
+                        logical_name: app_name,
+                        instances: instance.iter().cloned().collect(),
+                        selected_instance: instance,
+                    }));
+                }
                 AgentCommand::DesiredApps { response } => {
                     let _ = response.send(desired.clone());
                 }
@@ -186,6 +202,7 @@ fn spawn_fake_agent(
                         .iter()
                         .map(|member| crate::bun::agent::NodeStatus {
                             unreachable_since_unix_ms: None,
+                            labels_unheard: false,
                             node_id: member.clone(),
                             address: String::new(),
                             api_address: None,
@@ -374,9 +391,29 @@ fn spawn_fake_agent(
                     let _ = response.send(Ok(format!("{name} cleared {cleared}")));
                 }
                 AgentCommand::ClearFault {
-                    fault_id, response, ..
+                    fault_id,
+                    allow_workload_fault,
+                    allow_node_fault,
+                    allow_node_pressure,
+                    response,
                 } => {
                     let mut injected = injected.lock().await;
+                    // The real agent's rule: each class of fault needs its
+                    // own reversal grant.
+                    let allowed = injected
+                        .iter()
+                        .find(|fault| fault.id == fault_id)
+                        .is_none_or(|fault| match &fault.request.fault_type {
+                            kind if kind.is_node_operation() => allow_node_fault,
+                            FaultType::NodePressure { .. } => allow_node_pressure,
+                            _ => allow_workload_fault,
+                        });
+                    if !allowed {
+                        let _ = response.send(Err(crate::bun::BunError::FaultRejected {
+                            reason: format!("fault {fault_id} needs a reversal grant"),
+                        }));
+                        continue;
+                    }
                     let before = injected.len();
                     injected.retain(|fault| fault.id != fault_id);
                     let result = if injected.len() < before {
@@ -409,6 +446,16 @@ async fn start_cluster_with_desired(
     layout: Vec<(&str, Vec<InstanceStatus>)>,
     desired: Vec<crate::bun::diagnostics::DesiredAppEvidence>,
 ) -> FakeCluster {
+    start_cluster_with_metrics(layout, desired, None).await
+}
+
+/// [`start_cluster_with_desired`] whose nodes all read `metrics` as their
+/// metrics store, when given.
+async fn start_cluster_with_metrics(
+    layout: Vec<(&str, Vec<InstanceStatus>)>,
+    desired: Vec<crate::bun::diagnostics::DesiredAppEvidence>,
+    metrics: Option<Arc<RwLock<MayoStore>>>,
+) -> FakeCluster {
     let created = crate::sesame::token::create_token(
         "operator",
         crate::sesame::types::ApiRole::Admin,
@@ -436,6 +483,21 @@ async fn start_cluster_with_desired(
         None,
     )
     .unwrap();
+    let mut team_a_agent = crate::sesame::token::create_token(
+        "team-a-agent",
+        crate::sesame::types::ApiRole::Deployer,
+        crate::sesame::types::TokenScope {
+            apps: None,
+            namespaces: Some(vec!["team-a".to_string()]),
+        },
+        None,
+    )
+    .unwrap();
+    team_a_agent.token.kind = crate::sesame::types::TokenKind::Agent;
+    team_a_agent.token.fault_grant = Some(crate::sesame::types::FaultGrant {
+        sponsor: "operator".to_string(),
+        sponsor_principal: "token:operator".to_string(),
+    });
     let stop = CancellationToken::new();
     let mut listeners = Vec::new();
     let mut membership = Vec::new();
@@ -460,10 +522,26 @@ async fn start_cluster_with_desired(
     let members: Vec<String> = layout.iter().map(|(name, _)| name.to_string()).collect();
     let membership = Arc::new(RwLock::new(membership));
     let mut nodes = Vec::new();
+    let mut log_dirs = Vec::new();
     for ((name, instances), listener) in layout.into_iter().zip(listeners) {
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
         let injected: Injected = Arc::default();
         let snapshots: SnapshotLog = Arc::default();
+        let logs = tempfile::tempdir().unwrap();
+        let mut log_store = LogStore::new(logs.path().to_path_buf());
+        for row in &instances {
+            for line in 1..=8 {
+                log_store.ingest(&crate::ketchup::types::LogRecord {
+                    app: row.app_name.clone(),
+                    namespace: row.namespace.clone(),
+                    instance: row.id.clone(),
+                    stream: crate::ketchup::types::LogStream::Stdout,
+                    line: format!("{} line {line} on {name}", row.id),
+                    position: None,
+                });
+            }
+        }
+        log_dirs.push(logs);
         spawn_fake_agent(
             name.to_string(),
             members.clone(),
@@ -479,12 +557,18 @@ async fn start_cluster_with_desired(
             created.token.clone(),
             api_reader.token.clone(),
             team_a_deployer.token.clone(),
+            team_a_agent.token.clone(),
         ];
         let static_capabilities = crate::bun::capabilities::StaticCapabilities {
             test_policy: crate::testkit::safety::ClusterTestPolicy {
                 safety_class: crate::testkit::safety::ClusterSafetyClass::Development,
+                // Every class of fault, so a refusal in these tests is about
+                // the caller and the fault, never the node's policy.
                 allowed_operations: std::collections::BTreeSet::from([
                     crate::testkit::safety::OperationPermission::InjectWorkloadFaults,
+                    crate::testkit::safety::OperationPermission::InjectAgentWorkloadFaults,
+                    crate::testkit::safety::OperationPermission::AlterNodeState,
+                    crate::testkit::safety::OperationPermission::SaturateCapacity,
                 ]),
                 ..crate::testkit::safety::ClusterTestPolicy::default()
             },
@@ -492,8 +576,8 @@ async fn start_cluster_with_desired(
         };
         let app = router_with_upgrade(
             cmd_tx,
-            None,
-            None,
+            metrics.clone(),
+            Some(Arc::new(RwLock::new(log_store))),
             None,
             None,
             None,
@@ -545,7 +629,9 @@ async fn start_cluster_with_desired(
         operator: created.plaintext,
         api_reader: api_reader.plaintext,
         team_a_deployer: team_a_deployer.plaintext,
+        team_a_agent: team_a_agent.plaintext,
         stop,
+        _log_dirs: log_dirs,
     }
 }
 
@@ -1239,6 +1325,73 @@ async fn the_relay_reaches_a_peer_with_the_callers_own_credential() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// `relish wtf` reads each node's `/v1/diagnostics` through the relay,
+/// which forwards the caller's own credential. So the node that answers
+/// filters the per-instance evidence to the caller's scope: a token scoped
+/// to `api` relayed to node-2 reads `api`'s latency and not `web`'s.
+#[tokio::test]
+async fn relayed_diagnostics_are_filtered_by_the_node_that_answers() {
+    use crate::mayo::types::{MetricKey, Sample};
+    let now = Sample::now(0.0).timestamp;
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = MayoStore::new(directory.path().to_path_buf());
+    for (app, instance) in [("default/web", "web-0"), ("default/api", "api-0")] {
+        for le in ["0.1", "+Inf"] {
+            for (at, value) in [(now - 70, 10.0), (now - 10, 20.0)] {
+                let labels = std::collections::BTreeMap::from([
+                    ("app".to_string(), app.to_string()),
+                    ("instance".to_string(), instance.to_string()),
+                    ("namespace".to_string(), "default".to_string()),
+                    ("le".to_string(), le.to_string()),
+                ]);
+                let key = MetricKey::with_labels("http_request_duration_seconds_bucket", labels);
+                store.insert(&key, Sample::at(at, value));
+            }
+        }
+    }
+    store.flush().await.unwrap();
+    let cluster = start_cluster_with_metrics(
+        vec![("node-1", vec![]), ("node-2", vec![])],
+        Vec::new(),
+        Some(Arc::new(RwLock::new(store))),
+    )
+    .await;
+    let latency_apps = |body: &str| -> Vec<String> {
+        let snapshot: crate::bun::diagnostics::LocalDiagnosticSnapshot =
+            serde_json::from_str(body).unwrap();
+        let mut apps: Vec<String> = snapshot
+            .latency
+            .value()
+            .expect("latency")
+            .iter()
+            .map(|row| row.app.clone())
+            .collect();
+        apps.sort();
+        apps
+    };
+    let path = "/v1/nodes/node-2/relay/v1/diagnostics";
+
+    let (status, body) = relay(
+        &cluster,
+        reqwest::Method::GET,
+        path,
+        Some(&cluster.operator),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(latency_apps(&body), ["api", "web"]);
+
+    let (status, body) = relay(
+        &cluster,
+        reqwest::Method::GET,
+        path,
+        Some(&cluster.api_reader),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(latency_apps(&body), ["api"]);
+}
+
 /// A node-kill fault leaves the target's API open while gossip calls it
 /// dead. The relay must still reach it, or nobody outside the cluster
 /// network can watch it or clear the fault.
@@ -1321,6 +1474,161 @@ async fn a_node_fault_clear_reaches_a_member_gossip_has_declared_dead() {
     cluster.stop.cancel();
 }
 
+/// Put `request` on `cluster.nodes[node]` as fault `id`, as if it had been
+/// injected there.
+async fn plant(cluster: &FakeCluster, node: usize, id: u64, request: FaultRequest) {
+    cluster.nodes[node].injected.lock().await.push(FakeFault {
+        id,
+        request,
+        evidence: None,
+        injection: None,
+    });
+}
+
+/// A node-kill fault on `node`.
+fn node_kill(node: &str) -> FaultRequest {
+    FaultRequest {
+        fault_type: FaultType::NodeKill {
+            kill_containers: false,
+        },
+        target_service: String::new(),
+        target_node: Some(node.to_string()),
+        duration: std::time::Duration::from_secs(60),
+        ..kill(0)
+    }
+}
+
+/// A DNS fault on `web` in `namespace`.
+fn dns_in(namespace: &str) -> FaultRequest {
+    FaultRequest {
+        namespace: Some(namespace.to_string()),
+        ..network(FaultType::DnsNxdomain)
+    }
+}
+
+/// `DELETE path` on `cluster.nodes[entry]` as `token`.
+async fn clear_as(
+    cluster: &FakeCluster,
+    entry: usize,
+    path: &str,
+    token: &str,
+) -> (StatusCode, String) {
+    let response = reqwest::Client::new()
+        .delete(format!("{}{path}", cluster.nodes[entry].url))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
+    (status, response.text().await.unwrap())
+}
+
+async fn fault_ids(cluster: &FakeCluster, node: usize) -> Vec<u64> {
+    let injected = cluster.nodes[node].injected.lock().await;
+    injected.iter().map(|fault| fault.id).collect()
+}
+
+/// `relish fault clear ID` and `relish agent fault clear ID` send
+/// `?node=OWNER`, which only routes the clear. A granted agent
+/// clears a workload fault in its namespace that way, on the node that
+/// holds it.
+#[tokio::test]
+async fn a_granted_agent_clears_a_workload_fault_by_id_on_the_node_it_names() {
+    let cluster = start_cluster(vec![("node-1", vec![]), ("node-2", vec![])]).await;
+    plant(&cluster, 0, 2, dns_in("team-a")).await;
+
+    let (status, body) = clear_as(
+        &cluster,
+        0,
+        "/v1/fault/2?node=node-1&acknowledged=true",
+        &cluster.team_a_agent,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(fault_ids(&cluster, 0).await.is_empty());
+    cluster.stop.cancel();
+}
+
+/// A node fault's clear is a person's: an agent token with the fault grant
+/// is refused it, and the refusal comes from the fault the node holds, not
+/// from the request's query. Two node faults, a kill and node pressure, on
+/// the node asked, with and without `?node=`, and as a peer's fan-out
+/// (`?local=true`). The operator then clears the same faults, so nothing
+/// but the caller stood in the way.
+#[tokio::test]
+async fn an_agent_never_clears_a_node_fault() {
+    let cluster = start_cluster(vec![("node-1", vec![]), ("node-2", vec![])]).await;
+    plant(&cluster, 0, 1, node_kill("node-1")).await;
+    let pressure = FaultRequest {
+        fault_type: FaultType::NodePressure {
+            cpu_percentage: 50,
+            memory_percentage: 50,
+        },
+        ..node_kill("node-1")
+    };
+    plant(&cluster, 0, 2, pressure).await;
+
+    for id in [1, 2] {
+        for query in [
+            "?node=node-1&acknowledged=true",
+            "?acknowledged=true",
+            "?node=node-1&acknowledged=true&local=true",
+        ] {
+            let path = format!("/v1/fault/{id}{query}");
+            let (status, body) = clear_as(&cluster, 0, &path, &cluster.team_a_agent).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+            assert!(
+                body.contains("an agent token never clears a node fault"),
+                "{path}: {body}"
+            );
+        }
+    }
+    assert_eq!(fault_ids(&cluster, 0).await, vec![1, 2]);
+
+    for id in [1, 2] {
+        let path = format!("/v1/fault/{id}?node=node-1&acknowledged=true");
+        let (status, body) = clear_as(&cluster, 0, &path, &cluster.operator).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+    assert!(fault_ids(&cluster, 0).await.is_empty());
+    cluster.stop.cancel();
+}
+
+/// The request arrives at a node that doesn't hold the fault. It forwards
+/// the clear with the caller's own credential, and the node that holds the
+/// fault judges it: a node fault and another namespace's fault are
+/// refused, the agent's own namespace's fault is cleared.
+#[tokio::test]
+async fn a_forwarded_agent_clear_is_judged_by_the_node_that_holds_the_fault() {
+    let cluster = start_cluster(vec![("node-1", vec![]), ("node-2", vec![])]).await;
+    plant(&cluster, 1, 1, node_kill("node-2")).await;
+    plant(&cluster, 1, 2, dns_in("team-a")).await;
+    plant(&cluster, 1, 3, dns_in("team-b")).await;
+    let clear = |id: u64| {
+        let path = format!("/v1/fault/{id}?node=node-2&acknowledged=true");
+        let cluster = &cluster;
+        async move { clear_as(cluster, 0, &path, &cluster.team_a_agent).await }
+    };
+
+    let (status, body) = clear(1).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body.contains("an agent token never clears a node fault"),
+        "{body}"
+    );
+    let (status, body) = clear(3).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("team-b"), "{body}");
+    assert_eq!(fault_ids(&cluster, 1).await, vec![1, 2, 3]);
+
+    let (status, body) = clear(2).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("node-2 cleared fault 2"), "{body}");
+    assert_eq!(fault_ids(&cluster, 1).await, vec![1, 3]);
+    cluster.stop.cancel();
+}
+
 /// Gossip's roster for `members`, every one in `state`.
 fn roster_of(
     members: &[NodeMembershipInfo],
@@ -1333,7 +1641,7 @@ fn roster_of(
             gossip_address: info.address,
             state,
             incarnation: 1,
-            labels: Default::default(),
+            labels: crate::meat::NodeLabels::Heard(Default::default()),
         })
         .collect()
 }
@@ -1401,6 +1709,41 @@ async fn known_members_keep_a_dead_member_after_gossip_reaps_it() {
     assert_eq!(down.len(), 1);
     assert_eq!(down[0].info.node_id.0, "node-2");
     assert_eq!(down[0].state, Dead);
+}
+
+// A member gossip passed on before it spoke for itself counts from when this
+// node first listed it so, and stops once its labels arrive or it goes down
+// (#3454).
+#[tokio::test]
+async fn known_members_time_how_long_a_members_labels_have_been_unheard() {
+    use crate::mustard::state::NodeState::{Alive, Dead};
+    let known = KnownMembers::default();
+    let none = Default::default();
+    let start = std::time::Instant::now();
+    let at = |secs| start + std::time::Duration::from_secs(secs);
+    let members = [known_member("node-1", 1001), known_member("node-2", 1002)];
+    let heard = roster_of(&members, Alive);
+    let mut unheard = heard.clone();
+    unheard[1].labels = crate::meat::NodeLabels::Unheard;
+
+    known.refresh(unheard.clone(), &none, start).await;
+    known.refresh(unheard.clone(), &none, at(70)).await;
+    assert_eq!(
+        known.labels_unheard_secs(at(75)).await,
+        std::collections::HashMap::from([(crate::meat::NodeId::new("node-2"), 75)])
+    );
+    known.refresh(heard, &none, at(80)).await;
+    assert!(known.labels_unheard_secs(at(81)).await.is_empty());
+
+    // Unheard again after a return: the count starts again.
+    known.refresh(unheard.clone(), &none, at(100)).await;
+    assert_eq!(
+        known.labels_unheard_secs(at(101)).await,
+        std::collections::HashMap::from([(crate::meat::NodeId::new("node-2"), 1)])
+    );
+    unheard[1].state = Dead;
+    known.refresh(unheard, &none, at(110)).await;
+    assert!(known.labels_unheard_secs(at(111)).await.is_empty());
 }
 
 // A clean shutdown announces a graceful leave, but a rebooting council
@@ -1540,6 +1883,88 @@ fn the_relay_forwards_each_nodes_routing_for_apply_wait() {
     assert!(relay_allows(&get, "v1/resolve"));
     assert!(!relay_allows(&axum::http::Method::POST, "v1/resolve"));
     assert!(!relay_allows(&get, "v1/resolve/web"));
+}
+
+/// `relish apply --wait` shows the last lines of an instance that's failing
+/// its check, and asks only the node that runs it, so a node that doesn't
+/// answer can't hold them up (#3375). The target checks the caller's token
+/// for the app's logs, as it does without the relay.
+#[test]
+fn the_relay_forwards_one_nodes_log_entries_for_apply_wait() {
+    let get = axum::http::Method::GET;
+    assert!(relay_allows(&get, "v1/logs/entries/web/default"));
+    assert!(!relay_allows(
+        &axum::http::Method::POST,
+        "v1/logs/entries/web/default"
+    ));
+    assert!(!relay_allows(&get, "v1/logs/entries/web"));
+    assert!(!relay_allows(&get, "v1/logs/entries/web/default/more"));
+    assert!(!relay_allows(&get, "v1/logs/query/web/default"));
+    assert!(!relay_allows(&get, "v1/logs/sql"));
+}
+
+/// #3375: the lines `relish apply --wait` shows for a failing check come
+/// through the entry node from the node the instance runs on, last ones
+/// only, and a token that can't read the app's logs there gets none.
+#[tokio::test]
+async fn a_failing_checks_log_lines_come_from_its_own_node_through_the_relay() {
+    let failing = || {
+        let mut row = instance("default__web-0", "web", "starting");
+        row.health = Some(crate::bun::health::InstanceHealth {
+            phase: crate::bun::health::HealthPhase::Starting,
+            for_seconds: Some(1),
+            limit_seconds: Some(60),
+            probe: "http port 8080 path /healthz".to_string(),
+            last_failure: Some("404".to_string()),
+            failing_seconds: Some(1),
+            failed_probes: 2,
+            max_failed_probes: None,
+            withdrawals_last_hour: 0,
+        });
+        row
+    };
+    // Each node has an instance of this name, as after a move.
+    let cluster = start_cluster(vec![
+        ("node-1", vec![failing()]),
+        ("node-2", vec![failing()]),
+    ])
+    .await;
+    let rows = vec![crate::bun::agent::ClusterInstanceStatus {
+        node: "node-2".to_string(),
+        instance: failing(),
+    }];
+    let client = |token: &str| {
+        crate::relish::client::BunClient::new_with_token(&cluster.nodes[0].url, Some(token))
+    };
+    let operator = client(&cluster.operator);
+    let mut reader = crate::relish::failing_checks::TailReader::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let tails = loop {
+        let tails = reader.read(&operator, &rows, |_, _| true);
+        if !tails.is_empty() {
+            break tails;
+        }
+        assert!(std::time::Instant::now() < deadline, "no lines arrived");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let key = ("node-2".to_string(), "default__web-0".to_string());
+    let expected: Vec<String> = (3..=8)
+        .map(|line| format!("default__web-0 line {line} on node-2"))
+        .collect();
+    assert_eq!(tails.get(&key), Some(&expected));
+    // This one may read only the `api` app.
+    let refused = client(&cluster.api_reader)
+        .via_node("node-2")
+        .unwrap()
+        .instance_log_tail("web", "default", "default__web-0", 6)
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(crate::relish::RelishError::ApiError { status: 403, .. })
+        ),
+        "{refused:?}"
+    );
 }
 
 /// `relish wtf` asks every node for its GitOps view, since only a node knows
@@ -1707,6 +2132,7 @@ async fn the_relay_refuses_a_followed_event_stream() {
 fn volume_app(homes: &[&str]) -> crate::bun::diagnostics::DesiredAppEvidence {
     crate::bun::diagnostics::DesiredAppEvidence {
         drain_waiting: Vec::new(),
+        force_stopped_on: Vec::new(),
         moving_copies: Vec::new(),
         owner: None,
         app: "db".to_string(),
@@ -1718,6 +2144,7 @@ fn volume_app(homes: &[&str]) -> crate::bun::diagnostics::DesiredAppEvidence {
         volume_held_on: Vec::new(),
         blocked: None,
         volume_home_away: None,
+        volume_home_unheard: None,
         unschedulable: None,
         rollout_failed: None,
         rollout_waiting_on: Vec::new(),
@@ -1849,6 +2276,29 @@ async fn a_snapshot_request_on_one_of_the_volume_homes_stays_there() {
         assert_eq!(snapshot_log(&cluster, entry).await, EVERY_SNAPSHOT_COMMAND);
     }
     assert!(snapshot_log(&cluster, 2).await.is_empty());
+}
+
+/// #3367 review: a node where a forced drain stopped one of several replicas
+/// isn't among the app's homes, but its copy is the one an operator there
+/// means: it may hold writes no snapshot has.
+#[tokio::test]
+async fn a_snapshot_request_where_a_forced_drain_stopped_a_replica_stays_there() {
+    let mut db = volume_app(&["node-2"]);
+    db.force_stopped_on = vec!["node-1".to_string()];
+    let cluster = start_cluster_with_desired(
+        vec![("node-1", vec![]), ("node-2", vec![]), ("node-3", vec![])],
+        vec![db],
+    )
+    .await;
+    for (status, body) in every_snapshot_command(&cluster, 0).await {
+        assert!(status.is_success(), "{status} {body}");
+    }
+    assert_eq!(snapshot_log(&cluster, 0).await, EVERY_SNAPSHOT_COMMAND);
+    // Anywhere else, the running replica's copy is the one meant.
+    for (status, body) in every_snapshot_command(&cluster, 2).await {
+        assert!(status.is_success(), "{status} {body}");
+    }
+    assert_eq!(snapshot_log(&cluster, 1).await, EVERY_SNAPSHOT_COMMAND);
 }
 
 /// Away from every home of a multi-replica app there is no one right copy,

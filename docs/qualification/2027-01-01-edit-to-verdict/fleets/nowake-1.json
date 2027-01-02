@@ -1,0 +1,475 @@
+{
+  "plan": {
+    "hollow_nodes": 1000,
+    "council_members": 3,
+    "start_parallelism": 25,
+    "report_interval_secs": 5,
+    "steady_secs": 60,
+    "churn_fraction": 0.1,
+    "stop_when_overloaded": true
+  },
+  "host": "Apple M5 Max, 18 logical CPUs",
+  "started_at_unix": 1798851357,
+  "start_all_ms": 37283,
+  "gossip_converged_ms": 40436,
+  "council_sees_all_ms": 307,
+  "nodes_seeing_everyone": 1000,
+  "peers_seen_min": 1002,
+  "peers_seen_median": 1002,
+  "council_voters": 3,
+  "hollow_voters": 0,
+  "replicas": 1000,
+  "apply_ms": 17,
+  "first_replica_ms": 2253,
+  "all_replicas_ms": 10855,
+  "small_applies": {
+    "count": 20,
+    "errors": 0,
+    "p50": 14.898,
+    "p90": 18.799,
+    "p99": 27.125,
+    "max": 27.125
+  },
+  "raft_commit": [
+    {
+      "phase": "council-alone",
+      "latency": {
+        "count": 10,
+        "errors": 0,
+        "p50": 16.522,
+        "p90": 23.373,
+        "p99": 26.544,
+        "max": 26.544
+      }
+    },
+    {
+      "phase": "join",
+      "latency": {
+        "count": 76,
+        "errors": 0,
+        "p50": 19.01,
+        "p90": 28.765,
+        "p99": 44.085,
+        "max": 44.085
+      }
+    },
+    {
+      "phase": "deploy",
+      "latency": {
+        "count": 20,
+        "errors": 0,
+        "p50": 27.339,
+        "p90": 44.282,
+        "p99": 48.189,
+        "max": 48.189
+      }
+    },
+    {
+      "phase": "steady",
+      "latency": {
+        "count": 59,
+        "errors": 0,
+        "p50": 16.908,
+        "p90": 19.963,
+        "p99": 26.893,
+        "max": 26.893
+      }
+    },
+    {
+      "phase": "churn",
+      "latency": {
+        "count": 16,
+        "errors": 0,
+        "p50": 16.037,
+        "p90": 39.339,
+        "p99": 45.81,
+        "max": 45.81
+      }
+    }
+  ],
+  "fleet_runtime_lag": [
+    {
+      "phase": "council-alone",
+      "probes": 190,
+      "late_ms_total": 496.8876770000003,
+      "late_ms_max": 3.885875
+    },
+    {
+      "phase": "join",
+      "probes": 1503,
+      "late_ms_total": 2831.7797170000013,
+      "late_ms_max": 105.808625
+    },
+    {
+      "phase": "deploy",
+      "probes": 405,
+      "late_ms_total": 463.65324799999985,
+      "late_ms_max": 2.421791
+    },
+    {
+      "phase": "steady",
+      "probes": 1172,
+      "late_ms_total": 1372.592204999999,
+      "late_ms_max": 2.495875
+    },
+    {
+      "phase": "churn",
+      "probes": 312,
+      "late_ms_total": 877.6346239999995,
+      "late_ms_max": 60.899292
+    }
+  ],
+  "join_timeline": [
+    {
+      "at_ms": 0,
+      "converged": 0,
+      "alive_min": 0,
+      "known_min": 0,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 5078,
+      "converged": 106,
+      "alive_min": 125,
+      "known_min": 125,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 10113,
+      "converged": 389,
+      "alive_min": 911,
+      "known_min": 911,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 15150,
+      "converged": 731,
+      "alive_min": 980,
+      "known_min": 980,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 20189,
+      "converged": 903,
+      "alive_min": 996,
+      "known_min": 996,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 25224,
+      "converged": 970,
+      "alive_min": 1000,
+      "known_min": 1000,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 30018,
+      "converged": 992,
+      "alive_min": 1001,
+      "known_min": 1001,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 35089,
+      "converged": 997,
+      "alive_min": 1001,
+      "known_min": 1001,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 40167,
+      "converged": 999,
+      "alive_min": 1001,
+      "known_min": 1001,
+      "holding_down": 0
+    }
+  ],
+  "gossip_activity": [
+    {
+      "phase": "join",
+      "seconds": 40.702167125,
+      "membership_publishes_per_node_s": 3.221794053306197,
+      "directory_publishes_per_node_s": 3.085142852820518,
+      "suspicions_per_s": 0.0
+    },
+    {
+      "phase": "deploy",
+      "seconds": 20.717727834,
+      "membership_publishes_per_node_s": 2.7994382619902503,
+      "directory_publishes_per_node_s": 2.7994382619902503,
+      "suspicions_per_s": 0.0
+    },
+    {
+      "phase": "steady",
+      "seconds": 60.000082833,
+      "membership_publishes_per_node_s": 2.436179970065076,
+      "directory_publishes_per_node_s": 2.436179970065076,
+      "suspicions_per_s": 0.0
+    },
+    {
+      "phase": "churn",
+      "seconds": 16.458922542,
+      "membership_publishes_per_node_s": 0.21988073586013965,
+      "directory_publishes_per_node_s": 0.0,
+      "suspicions_per_s": 29.71032877469143
+    }
+  ],
+  "resources": [
+    {
+      "phase": "council-alone",
+      "seconds": 9.227935542,
+      "council_cpu_percent": 1.4087658004146035,
+      "council_rss_mb_max": 50.796875,
+      "fleet_cpu_percent": 1.3003992003827112,
+      "fleet_rss_mb_max": 17.21875,
+      "load_average_max": 1.35
+    },
+    {
+      "phase": "join",
+      "seconds": 77.252337625,
+      "council_cpu_percent": 36.05068902275823,
+      "council_rss_mb_max": 1372.703125,
+      "fleet_cpu_percent": 208.96455041091062,
+      "fleet_rss_mb_max": 6448.671875,
+      "load_average_max": 5.26
+    },
+    {
+      "phase": "deploy",
+      "seconds": 19.680514542,
+      "council_cpu_percent": 61.58375572007947,
+      "council_rss_mb_max": 1395.703125,
+      "fleet_cpu_percent": 285.7648862786527,
+      "fleet_rss_mb_max": 7237.65625,
+      "load_average_max": 5.32
+    },
+    {
+      "phase": "steady",
+      "seconds": 58.492326708,
+      "council_cpu_percent": 54.109661525348805,
+      "council_rss_mb_max": 1402.25,
+      "fleet_cpu_percent": 262.51306563087866,
+      "fleet_rss_mb_max": 8690.046875,
+      "load_average_max": 6.58
+    },
+    {
+      "phase": "churn",
+      "seconds": 15.479261542,
+      "council_cpu_percent": 55.68741103450755,
+      "council_rss_mb_max": 1404.921875,
+      "fleet_cpu_percent": 320.7517352509634,
+      "fleet_rss_mb_max": 9358.921875,
+      "load_average_max": 6.85
+    }
+  ],
+  "churn": {
+    "stopped_nodes": 100,
+    "replicas_lost": 134,
+    "detected_ms": 6235,
+    "rescheduled_ms": 12282,
+    "rejoined_ms": 3791,
+    "detection": {
+      "stop_ms": 683,
+      "observers": 900,
+      "fleet_first_down": {
+        "count": 100,
+        "errors": 0,
+        "p50": 1739.850375,
+        "p90": 2777.4957919999997,
+        "p99": 3299.926834,
+        "max": 3299.926834
+      },
+      "fleet_first_dead": {
+        "count": 100,
+        "errors": 0,
+        "p50": 6420.471625,
+        "p90": 7459.446625,
+        "p99": 8505.581791999999,
+        "max": 8505.581791999999
+      },
+      "fleet_half_down": {
+        "count": 100,
+        "errors": 0,
+        "p50": 3299.926834,
+        "p90": 4862.534584000001,
+        "p99": 5380.4259170000005,
+        "max": 5902.763916999999
+      },
+      "fleet_all_down": {
+        "count": 100,
+        "errors": 0,
+        "p50": 7977.757375,
+        "p90": 9552.22125,
+        "p99": 10596.784583999999,
+        "max": 10596.784583999999
+      },
+      "council_not_alive": {
+        "count": 100,
+        "errors": 0,
+        "p50": 3715.0116669999998,
+        "p90": 5227.59775,
+        "p99": 5731.183333999999,
+        "max": 6235.743542
+      },
+      "council_dead": {
+        "count": 100,
+        "errors": 0,
+        "p50": 8251.070500000002,
+        "p90": 9259.124917,
+        "p99": 10267.055666999999,
+        "max": 10267.055666999999
+      },
+      "timeline": [
+        {
+          "at_ms": 0,
+          "fleet_some_down": 0,
+          "fleet_some_dead": 0,
+          "fleet_half_down": 0,
+          "fleet_all_down": 0,
+          "council_not_alive": 0,
+          "council_dead": 0
+        },
+        {
+          "at_ms": 1000,
+          "fleet_some_down": 8,
+          "fleet_some_dead": 0,
+          "fleet_half_down": 0,
+          "fleet_all_down": 0,
+          "council_not_alive": 0,
+          "council_dead": 0
+        },
+        {
+          "at_ms": 2000,
+          "fleet_some_down": 78,
+          "fleet_some_dead": 0,
+          "fleet_half_down": 0,
+          "fleet_all_down": 0,
+          "council_not_alive": 2,
+          "council_dead": 0
+        },
+        {
+          "at_ms": 3000,
+          "fleet_some_down": 97,
+          "fleet_some_dead": 0,
+          "fleet_half_down": 22,
+          "fleet_all_down": 0,
+          "council_not_alive": 25,
+          "council_dead": 0
+        },
+        {
+          "at_ms": 4000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 0,
+          "fleet_half_down": 78,
+          "fleet_all_down": 0,
+          "council_not_alive": 65,
+          "council_dead": 0
+        },
+        {
+          "at_ms": 5000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 0,
+          "fleet_half_down": 97,
+          "fleet_all_down": 0,
+          "council_not_alive": 88,
+          "council_dead": 0
+        },
+        {
+          "at_ms": 6000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 14,
+          "fleet_half_down": 100,
+          "fleet_all_down": 0,
+          "council_not_alive": 99,
+          "council_dead": 0
+        },
+        {
+          "at_ms": 7000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 83,
+          "fleet_half_down": 100,
+          "fleet_all_down": 21,
+          "council_not_alive": 100,
+          "council_dead": 4
+        },
+        {
+          "at_ms": 8000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 97,
+          "fleet_half_down": 100,
+          "fleet_all_down": 61,
+          "council_not_alive": 100,
+          "council_dead": 38
+        },
+        {
+          "at_ms": 9000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 100,
+          "fleet_half_down": 100,
+          "fleet_all_down": 77,
+          "council_not_alive": 100,
+          "council_dead": 82
+        },
+        {
+          "at_ms": 10000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 100,
+          "fleet_half_down": 100,
+          "fleet_all_down": 98,
+          "council_not_alive": 100,
+          "council_dead": 98
+        },
+        {
+          "at_ms": 11000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 100,
+          "fleet_half_down": 100,
+          "fleet_all_down": 100,
+          "council_not_alive": 100,
+          "council_dead": 100
+        },
+        {
+          "at_ms": 12000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 100,
+          "fleet_half_down": 100,
+          "fleet_all_down": 100,
+          "council_not_alive": 100,
+          "council_dead": 100
+        }
+      ],
+      "rumour_queue": {
+        "seconds": 5.552196625,
+        "nodes": 900,
+        "datagrams_per_node_s": 5.001223777404998,
+        "updates_per_datagram": 24.12664559241327,
+        "full_share": 1.0,
+        "mean_queue_depth": 1055.321395702453,
+        "down": {
+          "queued": 561,
+          "first_sends": 448,
+          "first_send_wait_ms_mean": 10.314732142857142,
+          "first_send_wait_ms_max": 499,
+          "waited_over_1s": 0,
+          "waited_over_5s": 0,
+          "sends": 747,
+          "spent": 0,
+          "superseded": 0,
+          "in_flight_at_end": 561
+        },
+        "suspect": {
+          "queued": 89533,
+          "first_sends": 89312,
+          "first_send_wait_ms_mean": 142.41856637405948,
+          "first_send_wait_ms_max": 506,
+          "waited_over_1s": 0,
+          "waited_over_5s": 0,
+          "sends": 558940,
+          "spent": 0,
+          "superseded": 134,
+          "in_flight_at_end": 89414
+        }
+      }
+    }
+  },
+  "stopped": null
+}

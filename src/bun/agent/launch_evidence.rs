@@ -29,6 +29,8 @@ pub(super) struct LaunchEvidence {
     pub(super) rootless_network: Option<RootlessNetworkRecord>,
     /// The address the workload listens on, when it has its own.
     pub(super) container_ip: Option<Ipv4Addr>,
+    /// How the process ended, when it was already over by now (#3444).
+    pub(super) exit: Option<crate::bun::restart::ProcessExit>,
     /// Which execution the runtime ran, for the discovery journal.
     pub(super) execution: LaunchExecution,
     /// When this evidence was read, which happens once per launch. A
@@ -53,6 +55,7 @@ impl LaunchEvidence {
             rootless_network: grill.rootless_network_record(id).await,
             container_ip: grill.container_ip(id).await,
             execution: LaunchExecution::read(grill, id).await,
+            exit: super::health_checks::process_exit(grill, id).await,
             read_at: Some(std::time::Instant::now()),
         }
     }

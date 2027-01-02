@@ -359,7 +359,7 @@ pub enum LocalConfigCheck {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GitOpsStatus {
     /// The cluster's configuration, without credentials; `None` when
-    /// GitOps is off.
+    /// GitOps is off, and for a caller scoped to some apps or namespaces.
     pub config: Option<GitOpsConfig>,
     /// Whether the configuration carries sealed credentials.
     pub has_credentials: bool,

@@ -58,15 +58,16 @@ pub struct StandbyOrder {
 }
 
 impl StandbyOrder {
-    /// Whether a new cut is due, given how long ago this standby last
-    /// received one whole (`None`: not since its Bun started). It's
-    /// measured on the standby's own monotonic clock, never against the
-    /// time the home's clock put on the cut (review of #3268): a cut is
+    /// Whether a new cut is due, given how long ago this standby asked for
+    /// the last one it received whole (`None`: not since its Bun started).
+    /// It's measured on the standby's own monotonic clock, never against
+    /// the time the home's clock put on the cut (review of #3268): a cut is
     /// due when none is recorded, when this node hasn't received one since
-    /// it started, or an interval after the last it received.
-    pub fn due(&self, since_last_received: Option<std::time::Duration>) -> bool {
+    /// it started, or an interval after it asked for the last it received
+    /// (#3385), so the sending time isn't added to every copy's age.
+    pub fn due(&self, since_last_asked: Option<std::time::Duration>) -> bool {
         self.last_cut.is_none()
-            || since_last_received
+            || since_last_asked
                 .is_none_or(|since| since.as_millis() >= u128::from(self.interval_ms))
     }
 }
@@ -95,9 +96,6 @@ pub fn node_view(state: &crate::council::types::DesiredState, node: &NodeId) -> 
                 app: record.app.clone(),
                 ordinal,
             });
-            let held_back = placed(state, &record.app)
-                .is_some_and(|(home, epoch)| record.held_back(&home, epoch))
-                || record.new_volume_in_place.is_some();
             let keep_cut = record
                 .last_whole_cut
                 .as_ref()
@@ -121,7 +119,7 @@ pub fn node_view(state: &crate::council::types::DesiredState, node: &NodeId) -> 
                 last_cut: record.last_cut.clone(),
                 base: record.base.clone(),
                 keep_cut,
-                held_back,
+                held_back: record.held_back(),
             })
         })
         .collect()
@@ -134,7 +132,9 @@ pub fn node_view(state: &crate::council::types::DesiredState, node: &NodeId) -> 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StandbyStanding {
     /// Every app with `[standby]` whose standby holds no recorded whole
-    /// cut of its current generation: one being placed or seeded, or lost.
+    /// cut of its current generation: one being placed or seeded, or lost;
+    /// and every one started afresh, whose standby keeps the old volume's
+    /// last copy ([`super::StandbyRecord::new_volume_on`]).
     /// A node keeps any cuts it received of these, even when it's in no
     /// order of them, since they may be the only copy left. A node deletes
     /// the received cuts of an app in none of its orders only when the app
@@ -162,7 +162,7 @@ pub struct HomeStandby {
     pub taken_at_unix_ms: Option<u64>,
     /// The app was started afresh on this node with a new volume, after
     /// its old home was written off, and its standby keeps the last copy
-    /// of the old one ([`super::StandbyRecord::new_volume_elsewhere`]).
+    /// of the old one ([`super::StandbyRecord::new_volume_on`]).
     /// This node writes the gauges then: the old home is gone.
     pub new_volume: bool,
     /// The node whose volume was made again in place, when that's why the
@@ -192,7 +192,7 @@ pub fn standing(state: &crate::council::types::DesiredState, node: &NodeId) -> S
             state
                 .standbys
                 .get(app)
-                .is_none_or(|record| !record.settled())
+                .is_none_or(|record| record.new_volume_on.is_some() || !record.settled())
         })
         .map(|(app, _)| app.clone())
         .collect();
@@ -201,13 +201,12 @@ pub fn standing(state: &crate::council::types::DesiredState, node: &NodeId) -> S
         .records
         .values()
         .filter_map(|record| {
-            let new_volume = placed(state, &record.app)
-                .filter(|(home, epoch)| record.new_volume_elsewhere(home, *epoch));
-            let ours = match &new_volume {
-                Some((home, _)) => home == node,
-                None => &record.home == node,
+            // Started afresh elsewhere, its home is wherever it runs now.
+            let home = match &record.new_volume_on {
+                Some(_) => placed(state, &record.app)?.0,
+                None => record.home.clone(),
             };
-            if !ours {
+            if &home != node {
                 return None;
             }
             let standby = state.apps.get(&record.app)?.standby.as_ref()?;
@@ -217,7 +216,7 @@ pub fn standing(state: &crate::council::types::DesiredState, node: &NodeId) -> S
                 max_loss_ms: standby.max_loss.as_millis(),
                 assigned_at_unix_ms: record.assigned_at_unix_ms,
                 taken_at_unix_ms: record.last_cut.as_ref().map(|cut| cut.taken_at_unix_ms),
-                new_volume: new_volume.is_some() || record.new_volume_in_place.is_some(),
+                new_volume: record.held_back(),
                 in_place_at: record
                     .new_volume_in_place
                     .as_ref()
@@ -431,12 +430,21 @@ mod tests {
         // Written off: the app starts afresh on c at the same epoch. b's
         // whole cut is the only copy, the record says so, and c writes the
         // gauges, since a is gone.
-        state.scheduling.get_mut(&db()).unwrap()[0].node_id = NodeId::new("c");
-        assert_eq!(standing(&state, &NodeId::new("c")).unsettled, vec![db()]);
+        let c = NodeId::new("c");
+        state.scheduling.get_mut(&db()).unwrap()[0].node_id = c.clone();
+        state.standbys.note_placement(&db(), &c, 0, &state.moves);
+        assert_eq!(standing(&state, &c).unsettled, vec![db()]);
         let pinned = standing(&state, &NodeId::new("c")).homes;
         assert_eq!(pinned.len(), 1);
         assert!(pinned[0].new_volume);
         assert!(standing(&state, &a).homes.is_empty());
+        // #3453: held, it's never released, not even to a node the record
+        // doesn't name while the one it names holds the recorded cut.
+        let record = state.standbys.records.get_mut(&db()).unwrap();
+        record.generation = record.last_whole_cut.as_ref().unwrap().generation;
+        record.node = Some(NodeId::new("b"));
+        assert!(record.settled());
+        assert_eq!(standing(&state, &c).unsettled, vec![db()]);
 
         // No [standby] any more, or no app: nothing to keep.
         state.apps.get_mut(&db()).unwrap().standby = None;

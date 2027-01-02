@@ -384,9 +384,10 @@ pub struct FailoverFacts {
     /// home's last contact with the leader, both on the leader's clock
     /// (the cut's time clamped to the leader that recorded it). The time
     /// spent waiting for the home to be called dead isn't in it: nothing
-    /// was written then. What the home could still write under its last
-    /// lease after that word is (`standby::failover::lease_tail_ms`), so
-    /// it's "up to". Judged against `max_loss_ms`.
+    /// was written then. The lease the home could still write under after
+    /// that word is (`standby::failover::loss_bound_ms`), so it's "up to".
+    /// An automatic failover's is never over `max_loss_ms`; an operator's
+    /// may be.
     pub loss_bound_ms: u64,
     /// How long this leader had seen the home dead when it decided, in
     /// milliseconds; `None` for an operator's failover.
@@ -395,8 +396,8 @@ pub struct FailoverFacts {
 }
 
 impl FailoverFacts {
-    /// Whether the cut was older than the app's window: the failover lost
-    /// more than the app said it accepts.
+    /// Whether the failover may have lost more than the app said it accepts.
+    /// Only one by hand can (#3385).
     pub fn over_window(&self) -> bool {
         self.loss_bound_ms > self.max_loss_ms
     }

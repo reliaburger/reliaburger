@@ -1,0 +1,25 @@
+Planted bug: a rollout calls a replacement healthy once it runs.
+
+Promise: 5
+Bug: A rolling deploy waits for the new instance's process to run but never asks its health check, then sends it traffic and retires the old one.
+Expect: a version that fails its check replaces the working one, the deploy reports success, and requests fail under steady traffic.
+Test: lib bun::agent::tests::rolling_redeploy_rolls_back_when_the_probe_fails
+Reason: a probe-failing redeploy must produce an error event
+Soak: none yet: #3417 counts failed requests during deploys
+
+diff --git a/src/bun/agent/deploy_worker.rs b/src/bun/agent/deploy_worker.rs
+index e5063d93c..72264f6a4 100644
+--- a/src/bun/agent/deploy_worker.rs
++++ b/src/bun/agent/deploy_worker.rs
+@@ -1796,7 +1796,10 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
+         // and only published as a backend below — once it answers the
+         // health check the operator configured, not merely because its
+         // process came up.
+-        self.wait_for_deploy_health(new_id, spec, container_ip, gate, passed)
++        let mut unprobed = spec.clone();
++        unprobed.health = None;
++        unprobed.port = None;
++        self.wait_for_deploy_health(new_id, &unprobed, container_ip, gate, passed)
+             .await?;
+         let _ = events
+             .send(ApplyEvent::Progress {

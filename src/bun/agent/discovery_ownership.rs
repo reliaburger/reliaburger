@@ -134,6 +134,12 @@ const RETIREMENT_WRITE: WriteOwner = WriteOwner::AskAgain {
     detail: "service_retirement/landed",
 };
 
+/// How long a start waits for a network slot whose earlier owner the runtime
+/// has released but the journal hasn't forgotten yet (#3528). Forgetting is
+/// one journal write, which the owner's retirement asks for again until it
+/// lands, so a wait this long means the release is stuck.
+pub(super) const SLOT_RELEASE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// `Ok` once a write has landed; `StillRunning`, naming `work`, while it is
 /// in flight, so whoever asked asks again.
 pub(super) fn still_running_unless_landed(
@@ -348,6 +354,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             })?;
         let service =
             crate::onion::service_id::ServiceId::new(&instance.namespace, &instance.app_name);
+        if self.slot_is_being_released(reference, &service)? {
+            return Ok(Landing::InFlight);
+        }
         let deadline = self.turn_deadline();
         self.write_discovery_inventory(
             &service,
@@ -371,6 +380,68 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             WriteOwner::NetworkReference(reference.instance_id.clone()),
         )
         .await
+    }
+
+    /// Whether `reference`'s slot still has another instance's entry in the
+    /// journal that is on its way out, so the start must ask again (#3528).
+    ///
+    /// A slot is given back in two steps: the runtime frees it, then a later
+    /// journal write forgets it. In between, the runtime can hand the slot to
+    /// an instance that is starting, while the journal still names the old
+    /// owner as `ReleaseAuthorised`. Writing the newcomer then would put the
+    /// slot in the journal twice, which it refuses. So the start waits for
+    /// the forgetting, up to [`SLOT_RELEASE_PATIENCE`], and is refused after
+    /// that. A slot another instance still holds is refused at once. Both
+    /// refusals name the slot and its holder.
+    fn slot_is_being_released(
+        &mut self,
+        reference: &crate::grill::runc_intent::NetworkReference,
+        service: &crate::onion::service_id::ServiceId,
+    ) -> Result<bool, BunError> {
+        use crate::bun::discovery_owners::ReferencePhase;
+        let id = &reference.instance_id;
+        let slot = reference.container_index;
+        let holder = self.discovery_ownership.durable().and_then(|inventory| {
+            inventory
+                .references
+                .iter()
+                .find(|owner| {
+                    owner.reference.container_index == slot && owner.reference.instance_id != *id
+                })
+                .map(|owner| (owner.reference.instance_id.clone(), owner.phase))
+        });
+        let Some((holder, phase)) = holder else {
+            self.slot_release_waits.remove(id);
+            return Ok(false);
+        };
+        let refuse = |reason: String| BunError::BackendPublication {
+            service: service.clone(),
+            reason,
+        };
+        if phase != ReferencePhase::ReleaseAuthorised {
+            self.slot_release_waits.remove(id);
+            return Err(refuse(format!("network slot {slot} is held by {holder}")));
+        }
+        let now = tokio::time::Instant::now();
+        let since = match self.slot_release_waits.get(id) {
+            Some((waiting, since)) if waiting == reference => *since,
+            _ => {
+                crate::diag!(
+                    "bun: {id} waits for network slot {slot}: {holder}'s release of it is not finished yet"
+                );
+                self.slot_release_waits
+                    .insert(id.clone(), (reference.clone(), now));
+                now
+            }
+        };
+        if now.duration_since(since) < self.slot_release_patience {
+            return Ok(true);
+        }
+        self.slot_release_waits.remove(id);
+        Err(refuse(format!(
+            "network slot {slot} is still recorded for {holder}, whose release has not finished after {} s",
+            self.slot_release_patience.as_secs()
+        )))
     }
 
     /// Whether the journal itself, not the one before a write in flight,

@@ -1887,7 +1887,7 @@ match (registry_port, declared_registry) {
 
 Matching on a tuple, `(a, b)`, checks both values at once, and `_` means "any value, and I don't care which". The first arm reads "an explicit port wins, whatever the context says". Go would need a small `if` ladder here. The `match` also has to cover every combination, so a fourth case can't slip through unhandled. The forward and the API forward lead to the same VM, so the node that receives the build request finds its context in its own registry.
 
-And the Dockerfile had to be quick for two platforms. Builds target `linux/amd64` and `linux/arm64` by default. The usual way to build for an architecture you aren't running on is to emulate it with QEMU's user-mode binfmt handlers, and that makes a compiler several times slower. The burger's Dockerfile never runs a foreign instruction:
+And the Dockerfile had to be quick for two platforms. Builds targeted `linux/amd64` and `linux/arm64` by default then (we changed that later, [below](#building-for-the-nodes-you-have)). The usual way to build for an architecture you aren't running on is to emulate it with QEMU's user-mode binfmt handlers, and that makes a compiler several times slower. The burger's Dockerfile never runs a foreign instruction:
 
 ```dockerfile
 FROM --platform=$BUILDPLATFORM public.ecr.aws/docker/library/golang:1.27.1-alpine@sha256:8a59… AS build
@@ -1900,7 +1900,7 @@ COPY --from=build /out/burger /burger
 
 `$BUILDPLATFORM` is the builder's own platform, so the Go stage always runs natively. `$TARGETARCH` is the platform being built, and Go's compiler cross-compiles to it without help. The final stage is `scratch`, an empty image with nothing to execute, so the foreign platform only ever gets files copied into it. Go makes this unusually easy. A C program would need a cross toolchain per target, and Rust a linker and a target standard library for each.
 
-We measured it with the node's own Buildah invocation (vfs storage, both platforms) in a 4-vCPU Ubuntu 24.04 VM on an Apple M2 Max: 27 to 35 s from cold, almost all of it pulling the 72 MB Go image, then 17 s once that's cached. The same build for arm64 alone took 32 s cold and 8 s warm. Once the base image is there, the second platform costs about ten seconds, which isn't worth a `platform` override in a demo. The base image is pinned by digest and comes from the ECR mirror of Docker Hub's official image, for the same reason podinfo's Redis does: no anonymous pull limits.
+We measured it with the node's own Buildah invocation (vfs storage, both platforms) in a 4-vCPU Ubuntu 24.04 VM on an Apple M2 Max: 27 to 35 s from cold, almost all of it pulling the 72 MB Go image, then 17 s once that's cached. The same build for arm64 alone took 32 s cold and 8 s warm. Once the base image is there, the second platform costs about ten seconds, which didn't seem worth a `platform` override in a demo. The base image is pinned by digest and comes from the ECR mirror of Docker Hub's official image, for the same reason podinfo's Redis does: no anonymous pull limits.
 
 Measuring turned up a problem. Buildah keeps a two-platform build as a manifest list, and the runner exported it with `buildah push`, which picks the builder's own platform out of the list. So Pickle received a single-architecture image under a spec that asked for two. On a quickstart that's harmless, since every node shares the host's architecture. On a mixed cluster, nodes of the other architecture would pull an image they can't run.
 
@@ -1936,6 +1936,172 @@ The table itself had fixed column widths, 30 characters for REPOSITORY. That was
 Should the field bump the compatibility generations? Our first answer was no. The change looked additive: those two attributes let a new node read an old catalogue, and an old node would ignore the new field, since `#[serde(deny_unknown_fields)]` sits only on the registry request envelopes and serde doesn't apply it to the structs inside them. We had a test that parsed new output with copies of the old structs to prove it. Then we asked what that argument costs. It holds only while every path is self-describing JSON, and it has to be re-checked, path by path, every time someone adds a field. Before 1.0 the rule is simpler: any change to what goes on the wire or into durable state bumps the generation, and an upgrade across it means a fresh cluster. So `compatibility::CURRENT` moved to protocol 28, state 47, and the old-structs test went, because there are no older nodes left to talk to.
 
 That left images we don't build. The pull-through cache asked upstream for the node's own platform and stored that one image under the tag, so on a mixed cluster the first puller decided what everyone else ran. An arm64 node asking for `redis:7` after an amd64 node got amd64. Now the cache asks upstream for what the tag names as it stands (`UpstreamRegistry::fetch_root`) and keeps an index as an index: the index blob and its `linux/amd64` and `linux/arm64` manifests, committed under the tag in the same shape a pushed index has. Configs and layers stay upstream. The pull then goes down the same path as a pushed image, `materialise_for_architecture`, which picks the node's platform from the index. The one difference is an extra argument, `fill: Option<(&dyn UpstreamRegistry, &ImageReference)>`: when the catalogue doesn't hold the chosen platform yet, the cache fetches it from upstream by digest and commits it, tagged by that digest the way a push records it. `if let Some((upstream, image)) = fill && catalog…is_none()` is a let chain, new in the 2024 edition: the pattern has to match *and* the condition has to hold, without nesting a second `if`. The test pulls a two-platform upstream image as amd64 on one node, as arm64 on a second, and then both from a third, which mustn't send upstream a single request. It also fixed something nobody had noticed. A stale cache entry is checked with a `HEAD` of the tag, and upstream answers that with the index digest, which never matched the platform digest we'd stored, so every recheck refetched the image. The catalogue's shape didn't change, only what goes into it, so the compatibility generations stayed where they were.
+
+### Building for the nodes you have
+
+Ten seconds didn't seem worth an override. But who pays them? Everyone whose cluster has one architecture, on every build, for an image no node will ever pull. And the burger is the good case, because it cross-compiles. A Dockerfile with a plain `RUN` needs an emulator for the foreign half, and on a node without one the build fails for the sake of a machine that doesn't exist.
+
+The cluster knows what its nodes are, so it can choose. The first question was how to tell "you didn't say" from "you said both". `BuildSpec` filled in the default as it parsed, so by the time anything looked, the two were the same. Now an absent `platform` stays an empty list, and only the node that takes the build fills it in. We put the choice there rather than in `relish` so that a script calling `POST /v1/build` gets the same answer as you do.
+
+The next question was whom to ask. We expected to find each node's architecture in the reports the leader collects. It isn't there. Every node does say what it is at `/v1/capabilities`, though, and one node already knew how to collect that from all the others within five seconds, for `GET /v1/capabilities/cluster`. So `build_platforms.rs` reuses that collection. It needs no leader, and nothing new goes on the wire between nodes.
+
+The answers come back as an enum, because "no answer" has more than one meaning:
+
+```rust
+enum NodeArchitecture {
+    Reported(String),
+    Silent,
+    Down,
+}
+```
+
+A Rust enum variant can carry data, so only a node that `Reported` has a string to read. In C you'd write a tag and a union and hope that everyone checks the tag. Here the `match` is the only way to get at the string.
+
+Then we count, and the decision is one more `match`:
+
+```rust
+match (amd64, arm64) {
+    (1.., 1..) => /* both, because both are here */,
+    (1.., 0) if all_known => /* amd64 alone */,
+    (0, 1..) if all_known => /* arm64 alone */,
+    _ => /* both, to be safe */,
+}
+```
+
+`1..` is a range pattern: one or more. `if all_known` is a guard, and the arm matches only when it's true too. When it isn't, the match falls through to the last line, and that line is the one we argued about.
+
+What should a build do when `node-3` is down? We could leave it out. The build would be quick, and right for every node that's up. Then `node-3` comes back, it's the one Arm machine in the rack, and the next deploy that lands there fails with an image built an hour ago. We could refuse to build, but then one dead node stops you shipping, possibly the fix for whatever killed it. Building both costs time and nothing else. So any doubt means both, and the output names the node to blame:
+
+```
+  building linux/amd64, linux/arm64 (both, to be safe: node-3 is down, and could be either architecture)
+```
+
+That needs a list of nodes that includes the dead ones. The live members don't have them, so we also read gossip's roster, which remembers a node for a day after it dies, and the council's seats, which it holds until it's retired. If both architectures are already present, doubt changes nothing and we don't mention it.
+
+The reason travels with the platforms, in the same struct, to the API's answer and to `relish build -o json`:
+
+```rust
+pub struct BuildAccepted {
+    pub build_id: u64,
+    #[serde(flatten)]
+    pub platforms: PlatformChoice,
+}
+```
+
+`#[serde(flatten)]` writes the inner struct's fields next to `build_id` instead of nesting them under `platforms`. It's what embedding a struct does to Go's JSON.
+
+Now there's a new way to be wrong. Build on an arm64 cluster, add an x86 node, and the image has nothing for it. An index was already matched against the node's architecture. A single image wasn't matched against anything: the node unpacked it, runc started it, the kernel said `exec format error`, and the app restarted until its budget ran out. So `check_architecture` reads the `architecture` in the image's config before unpacking a byte, and both cases end in the same refusal, `NoBuildForNode`, which says what the node runs, what the image has, and how to fix it. It's a `LaunchProblem` ([Chapter 8](08-breaking-things-on-purpose.md)), the kind of failure the agent doesn't restart, because the same image won't run any better the third time.
+
+Except when it might. A batch task retried by the scheduler can land on another node, and that node may have the right architecture. `refuses_spec` answers "is this spec hopeless everywhere?", and for this problem it says no, so a task keeps its `max_attempts`.
+
+The config is the image's own word for what it is, and some images lie. Cross-compile an amd64 binary on an Apple silicon Mac, pack it `FROM scratch` with a plain `docker build`, and the image says `arm64`. It used to run fine on amd64 and is now refused, and so is one that only worked because the host had QEMU's binfmt handlers installed. We took that trade. A clear refusal you can fix with one flag beats a crash loop you have to diagnose.
+
+A build is held to the same rule. `check_exported_platforms` used to skip a build for one platform, since there was no index to look in, and that was harmless while two was the default. Now one is the usual case, so it reads the config of what Buildah exported and asks `architecture_runs_on`, the function the nodes ask. A build that fails it is never pushed. But it only knows what Buildah wrote, and [Buildah writes down the platform it was asked for](https://github.com/containers/buildah/blob/v1.33.7/imagebuildah/stage_executor.go#L2082-L2084), even when the last stage says `FROM --platform=linux/amd64` and everything in the image is amd64. That one still gets through to `exec format error`, and the manual says not to write it.
+
+`a_buildah_build_for_one_architecture_lands_as_one_signed_image` does the whole thing with a real Buildah, on Linux. It builds one tag for both platforms, then again without naming any, and checks that the second is a plain image with a signature that verifies, that nothing of the first is left in Buildah's storage, and it prints how long each took. The decisions themselves need no Buildah. `tests/build.rs` runs mock nodes of each architecture, one that won't say and one that's down, and reads what the builder was asked for.
+
+### Whose path is it?
+
+A build's `context` is a path, and for a long time two machines read it. `relish` packed the directory and uploaded it. Then the node checked the request with `validate_build`, and for an absolute path that check asked whether the directory existed. On whose disk? The node's. Send the same build to a cluster on another machine and it was refused, with "build context does not exist", after the context had already arrived ([#3439](https://github.com/reliaburger/reliaburger/issues/3439)).
+
+We never noticed, because a relative path skipped the check and our laptop examples all use one. The bug had a second edge, too. Anyone allowed to build could send a path and learn from the answer whether the node had it.
+
+The type didn't help. `PathBuf` says "this is a path" and nothing about which machine it belongs to, so `spec.context.exists()` compiles happily in either program. So we split the function by who can answer the question. `validate_build` looks only at what a node uses: the destination and the Dockerfile's path inside the context. `check_context` touches the disk, and only `relish` calls it, for every section before it uploads the first:
+
+```rust
+pub fn check_context(context_dir: &Path, dockerfile: &str) -> Result<(), BuildError> {
+    if !context_dir.is_dir() {
+        return Err(BuildError::ContextNotFound { path: context_dir.to_path_buf() });
+    }
+    if !context_dir.join(dockerfile).is_file() {
+        return Err(BuildError::DockerfileNotFound { path: dockerfile.to_string() });
+    }
+    Ok(())
+}
+```
+
+Then the second test failed, in words we hadn't written: `context path ... does not exist`. The config parser's validation had a copy of the same check. That one is worse than it looks, because when a file has jobs as well, every council member validates it for itself, and they all have to reach the same answer. A check that reads the local disk can say yes on one machine and no on the next. A replicated decision may depend on the request and on the replicated state, and on nothing else. We know this one from reading the code: we never made two members disagree. So that copy is gone, and a plain `relish apply` no longer cares whether the context is there.
+
+`a_node_accepts_a_context_that_only_the_client_has` gives the node's check a path that isn't there. `a_missing_context_or_dockerfile_is_refused_before_anything_uploads` gives `relish` a good section followed by a bad one, and checks that the stub registry never heard from it.
+
+### Who can build?
+
+Three nodes, Buildah on one. You send a build to a node that hasn't got it, and it should pass the work on. Chapter 12 does that: each node says in its state reports whether it has Buildah, and the node you asked picks one that does.
+
+Can you see the problem? State reports go to the leader. Ask the leader and the build runs. Ask the third node, and it looks through the reports it has received, which is none, and tells you that no node in this cluster has Buildah. One cluster, one question, two answers ([#3442](https://github.com/reliaburger/reliaburger/issues/3442)).
+
+We found it by reading, so the first job was to see it happen. `a_follower_without_buildah_hands_the_build_to_a_peer_that_has_it` starts a node with two peers, one of which can build. Given the leader's reports it passed. Given a follower's it got the 503.
+
+The cure was already in the building. To pick the platforms, the node asks every other node for its capabilities. So each node now answers one more question there, and `ask_nodes` reads both answers from one collection:
+
+```rust
+#[serde(default)]
+pub buildah: Option<bool>,
+```
+
+Why not a plain `bool`? Because there are three answers. `Some(true)` and `Some(false)` come from a Buildah that replied or wasn't there. `None` means `buildah --version` was still running when the node stopped waiting: three seconds for a capability report, which has to fit inside a five-second collection. In Go you'd reach for a `*bool` and hope nobody forgets the nil check. With an `Option` the compiler doesn't let you forget. The probe is two lines:
+
+```rust
+let answer = tokio::time::timeout(deadline, output).await.ok()?;
+Some(answer.is_ok_and(|out| out.status.success()))
+```
+
+`timeout` returns a `Result`, and `.ok()` turns it into an `Option`, with an expired timer as `None`. We've used `?` to hand an error back to the caller. It works on an `Option` too: on `None`, the function returns `None` there and then. `a_hanging_buildah_is_given_up_on` runs it on a script that sleeps for 30 seconds.
+
+Anyone with a token can ask for a node's capabilities, and each request now started a process. So the node keeps its last answer for 15 seconds, which is how long a capability report is valid anyway. The answer sits behind a `tokio::sync::Mutex`, and a request holds the lock while it probes. Ten requests at once therefore start one `buildah`, and nine of them wait for its answer.
+
+Then the merge queue taught us that we'd thrown the third answer away ourselves. Two tests that build with a real Buildah failed in the same run, both with a 503: `no node in this cluster has Buildah on its PATH`. Buildah was installed, and a third Buildah test passed minutes later. The two that failed were the first to start Buildah, side by side, on a busy machine with a cold disk. The node that took each build gave its own Buildah the report's three seconds, and ended the wait with `.unwrap_or(false)`. That one call turned "hasn't answered yet" into "isn't there", and the error told the reader to go and install a program they already had. An operator with a slow node would have been told the same.
+
+There were two mistakes, and each has its own fix. The first is the deadline. Three seconds is right for a report, which anyone may ask for and which mustn't hold up a collection. Somebody who asked for a build would sooner wait than be refused, so a build request gives Buildah 20 seconds (`BUILD_REQUEST_PROBE_TIMEOUT`). The second is the `unwrap_or`. The handler now keeps the `Option` and matches on it at the end:
+
+```rust
+let error = match local {
+    None => silent_builder_error(probe.deadline),
+    Some(_) => no_builder_error(&answers.unheard()),
+};
+```
+
+A `match` on an `Option` must handle both `Some` and `None`, or it doesn't compile. `Some(_)` takes either `bool`; the underscore is a pattern that matches anything and binds no name. A node whose Buildah stayed silent still asks its peers, and hands over the build if one of them can take it. Only if none can does it answer: `Buildah on this node didn't answer within 20 s, and no other node that answered has it. Try again`. It doesn't mention installing anything.
+
+To test this we needed a Buildah that's slow on demand, so `BuildSettings` carries a `BuildahProbe`: the program to run and how long to wait. In production that's `buildah` and 20 seconds. `a_builder_that_answers_after_four_seconds_still_gets_the_build` names a shell script that sleeps for four seconds and expects a 202. `a_builder_that_never_answers_is_not_called_missing` names one that sleeps for 30, waits one second, and expects the new message word for word. Both failed first, with the very message the merge queue got. Real Buildah isn't on the laptops we develop on, so only CI's privileged Linux job runs the two tests that started this.
+
+The same distinction decides what the error may claim about other nodes. "No node in this cluster has Buildah" is only true if every node said so. When `node-3` is down or silent, it may be the builder, so the error says that no node *that answered* has Buildah, and names `node-3`.
+
+`find_peer_builders` used to take the whole table of reports to look up one flag. Now it takes the question: `can_build: impl Fn(&str) -> bool`, any function from a node's name to yes or no. The handler passes a closure over the answers, and the unit test passes `|node| node == "builder"`.
+
+### One command from an edit to a verdict
+
+Change a line of Go, and finding out whether it worked took two commands: `relish build app.toml`, then `relish apply --wait app.toml`. Forget the first and you wait patiently for the old code. An agent does worse. It has to remember the order, parse two answers and decide whose failure it's looking at. `relish apply --build --wait` is both commands in one, with one answer ([#3377](https://github.com/reliaburger/reliaburger/issues/3377)).
+
+It's a flag and not a `relish dev` or a `relish try`. The verb is still "apply this file", and a new command is one more thing to know.
+
+The code for both halves existed, but it was tangled up with printing. So `commands::build` became a `BuildRun`, and each line for people goes out through a parameter:
+
+```rust
+pub async fn build_all(
+    &self,
+    report: &mut BuildReport,
+    mut narrate: impl FnMut(&str),
+) -> Result<(), RelishError>
+```
+
+`impl FnMut(&str)` accepts any closure that takes a string and may change what it captured, much like passing a `func(string)` in Go, except that the compiler generates a copy of `build_all` for each closure and calls it directly. `&mut BuildReport` is there for the failure case. A `Result` is either a value or an error, never both, and when the third image fails we still want to say the first two were pushed. Writing them into the caller's report as we go keeps them.
+
+The order matters more than the code. What if the token's role can't apply? An agent's token can't: it proposes changes, and a person approves them. Without a check, the command would upload the context and fail at the registry, in the registry's words, which say nothing about `relish agent propose`. So before building, `relish` asks. There's no "may I?" route, and we didn't want to grow the API for one flag, so it sends the apply route a manifest that can't be valid. The route checks who you are before it reads what you sent. A 403 is therefore exactly the refusal the real apply would give, and a 400 means you'd have got through. Nothing is stored and nothing is audited. It's a slightly cheeky use of an error, so `an_agent_token_gets_applys_refusal_before_anything_is_built` runs it against the real router: if someone ever swaps those two checks, the test fails.
+
+A build that fails ends the command, and the cluster's desired state is untouched because the apply was never sent. The answer has a `stages` object: the stage reached, how long each took, and what went wrong first. The text a failed build prints comes from a Dockerfile, which can print anything, so it goes in an `untrusted` wrapper ([Chapter 19](19-built-for-agents.md)), cut to its last lines, and never into the error's message.
+
+Showing the end of a build's output turned out to need more than a wrapper. The node kept the last ten lines of stderr and, since 0.1.0, handed them over newest first. Worse, a compiler prints its errors on stdout as often as not, and those were thrown away: all you saw was Buildah saying that step 4 had failed. Now both streams go into one pipe (`std::io::pipe` gives its two ends, and `try_clone` duplicates the writing one), so their lines stay in the order Buildah wrote them. (Inside one `RUN` step Buildah relays the two streams separately, so neighbouring lines can still swap.) The reader keeps only the last 4 KiB. One detail is easy to miss: a pipe ends when its last writer closes, and the `Command` we spawned from still owns two. Without `drop(command)` the read never finishes.
+
+The output is stored with the build, where the status route checks the caller's namespace before it answers. It doesn't go into the node's own log. Nobody can delete a line from there, every namespace shares it, and people paste it into bug reports. The log gets the reason's first line, which names the build, the failed stage and the exit status, and `a_failed_build_leaves_its_output_out_of_the_nodes_log` keeps it that way.
+
+Do you need a new tag for every try? No. An apply binds the tag to the digest the registry holds for it right now, so `api:dev` with new content is a new spec, and a new spec rolls out. `a_rebuilt_tag_changes_the_desired_spec_only_when_its_digest_changed` pins that down without Buildah, and `apply_build_rolls_a_changed_image_out_under_the_same_tag` in `tests/build.rs` does it with a real one.
+
+We also expected the opposite to hold: build the same content again and nothing happens. It doesn't. We built one context twice with Buildah, and got the same layer and two different manifests, because the image's config records when it was created. A new digest is a new spec, so the app rolls out again. Buildah's [`--timestamp`](https://github.com/containers/buildah/blob/v1.33.7/docs/buildah-build.1.md) can pin that time, but it pins every file's modification time too, and a web server that derives `Last-Modified` from it would tell browsers that nothing ever changes. So every `--build` that succeeds is a rollout.
+
+Surprising is fine as long as it isn't silent. `relish` reads each app's digest before and after the apply, and when one moved it says so: `web: web:dev has a new digest, so the app rolls out`. It claims nothing for an app that's new, or whose digest stayed. `an_unchanged_page_built_again_still_ends_ready` runs the whole thing under runc: build, apply, wait, then again with nothing changed, and the app is ready both times.
+
+Which digest, though? We first asked the node for what it runs, and every test passed. Then we ran the real `relish` against three nodes, and it rolled out a new page without a word. A node finds its new placement at its next poll, a second or two after the apply, so right after it the node still ran the old image, and both looks gave the same digest. Our runc test never saw it, because there the node and the council are one process. `relish` now asks for the app's spec, which any node reads from the leader, and the test's stub node is as slow as a real one.
 
 ### Cleaning up after Buildah
 

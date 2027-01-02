@@ -27,8 +27,10 @@
 //! - [`activate`]: the new home's side of a failover, making the cut the
 //!   live volume.
 //! - [`evidence`]: what `relish inspect` and `relish wtf` show of it.
+//! - [`advice`]: what `relish wtf` says to do when the app's node dies.
 
 pub mod activate;
+pub mod advice;
 pub mod copy;
 pub mod evidence;
 pub mod failover;

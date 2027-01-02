@@ -1,0 +1,37 @@
+Old bug put back: a rollout trusts a report from before the rollback.
+
+Promise: 5, 11
+Issue: #3081
+Bug: A step carried over from a superseded rollout finishes on any "running the right version" report, even one the node sent before it picked up the old step. The node then deploys with no step, outside the budget.
+Expect: on a rollback, more nodes redeploy at once than max_surge and max_unavailable allow, and the step is reported finished before it is.
+Test: lib cluster::rollout::tests::a_carried_step_waits_for_reports_sent_after_it_was_carried
+Reason: assertion failed: advance\.finish\.is_empty|finish: \[\s*"node-1"
+Soak: scripts/release/qualify-sustained.sh
+
+diff --git a/src/cluster/rollout.rs b/src/cluster/rollout.rs
+index 80a906f7e..48c775bd0 100644
+--- a/src/cluster/rollout.rs
++++ b/src/cluster/rollout.rs
+@@ -467,18 +467,14 @@ pub fn plan_advance(
+     // step (#3081), and never in the advance that carries it: the report it
+     // holds may predate the node picking up its old step, and show the very
+     // version a rollback re-targets the step at.
+-    let started = rollout.started_at_unix_ms;
+-    let starting = advance.start.is_some();
+     for step in rollout.steps.iter_mut().filter(|step| step.in_flight()) {
+-        let carried = step.granted_at_unix_ms < started;
+         let finished = match nodes.get(&NodeId::new(&step.node)) {
+             None => true,
+             Some(progress) => {
+-                (!carried || (progress.heard_since_carried && !starting))
+-                    && matches!(&progress.share, NodeShare::Converged {
+-                        fingerprint: converged,
+-                        healthy: true,
+-                    } if *converged == step.fingerprint)
++                matches!(&progress.share, NodeShare::Converged {
++                    fingerprint: converged,
++                    healthy: true,
++                } if *converged == step.fingerprint)
+             }
+         };
+         if finished {

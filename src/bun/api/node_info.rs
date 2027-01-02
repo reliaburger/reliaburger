@@ -1,7 +1,7 @@
 //! Node information routes: health, readiness, version, capabilities,
 //! diagnostics, desired apps and the path probe.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::*;
 
@@ -128,6 +128,16 @@ pub(super) async fn local_capability_report(
     };
     let mut wired = wired;
     wired.member_count = membership_count;
+    // Probe now rather than trust startup: the host may have enabled the cpu
+    // and memory controllers (#2242), or installed Buildah, since.
+    let policy = &state.static_capabilities.test_policy;
+    let (node_pressure, buildah) = tokio::join!(
+        crate::smoker::node_pressure::probe(crate::smoker::node_pressure::NodePressureLimits {
+            max_cpu_percentage: policy.max_node_pressure_cpu_percent,
+            max_memory_percentage: policy.max_node_pressure_memory_percent,
+        }),
+        crate::bun::build_runner::reported_buildah(),
+    );
     crate::bun::capabilities::ClusterCapabilities::derive_with_observations(
         &state.static_capabilities,
         &wired,
@@ -136,23 +146,8 @@ pub(super) async fn local_capability_report(
             placement: Some(placement),
             cluster_id,
             council_quorum,
-            // Probe now rather than trust startup: the host may have enabled
-            // the cpu and memory controllers since (#2242).
-            node_pressure: Some(
-                crate::smoker::node_pressure::probe(
-                    crate::smoker::node_pressure::NodePressureLimits {
-                        max_cpu_percentage: state
-                            .static_capabilities
-                            .test_policy
-                            .max_node_pressure_cpu_percent,
-                        max_memory_percentage: state
-                            .static_capabilities
-                            .test_policy
-                            .max_node_pressure_memory_percent,
-                    },
-                )
-                .await,
-            ),
+            node_pressure: Some(node_pressure),
+            buildah,
         },
     )
 }
@@ -181,10 +176,18 @@ pub(super) fn council_has_live_quorum(
 pub(super) async fn cluster_capabilities_handler(
     State(state): State<ApiState>,
 ) -> Json<crate::bun::capabilities::ClusterCapabilityReport> {
+    Json(collect_cluster_capabilities(&state).await)
+}
+
+/// This node's capability report and every live peer's, or why a peer's is
+/// missing, within one shared deadline.
+pub(super) async fn collect_cluster_capabilities(
+    state: &ApiState,
+) -> crate::bun::capabilities::ClusterCapabilityReport {
     let started = std::time::SystemTime::now();
     let deadline =
         tokio::time::Instant::now() + crate::bun::capabilities::CLUSTER_COLLECTION_TIMEOUT;
-    let local = local_capability_report(&state).await;
+    let local = local_capability_report(state).await;
     let mut nodes = vec![
         crate::bun::capabilities::CollectedNodeCapability::Evidence {
             node_id: local.node_id.clone(),
@@ -218,7 +221,7 @@ pub(super) async fn cluster_capabilities_handler(
         collected_capability_node_id(left).cmp(collected_capability_node_id(right))
     });
 
-    Json(crate::bun::capabilities::ClusterCapabilityReport {
+    crate::bun::capabilities::ClusterCapabilityReport {
         schema_version: crate::bun::capabilities::CAPABILITY_SCHEMA_VERSION,
         collected_by: state.static_capabilities.node_id.clone(),
         observed_at_unix_ms: system_time_millis(started),
@@ -226,7 +229,7 @@ pub(super) async fn cluster_capabilities_handler(
             started + crate::bun::capabilities::CLUSTER_COLLECTION_TIMEOUT,
         ),
         nodes,
-    })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -241,7 +244,15 @@ pub(super) struct DiagnosticsQuery {
 /// `window_seconds` (#2847), not sampled live, so a peak that has ended
 /// still shows and the request doesn't wait. The window is 60 s to an
 /// hour; twenty minutes is the default, what `relish wtf` reads (#2880).
+///
+/// A caller scoped to some apps or namespaces reads the throttling and
+/// latency of the instances in its scope, as `/v1/diagnostics/apps` and
+/// `/v1/top` answer it. The node's own evidence (disks, its certificate,
+/// the backup loop) names no tenant and is the same for every caller. The
+/// node relay forwards this route with the caller's own credential, so the
+/// node that answers is the one that filters.
 pub(super) async fn diagnostics_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     live_identity: Option<axum::Extension<crate::sesame::credentials::LiveNodeIdentity>>,
     renewal: Option<axum::Extension<crate::sesame::renewal_worker::RenewalMonitor>>,
     backup: Option<axum::Extension<crate::council::backup::BackupMonitor>>,
@@ -264,8 +275,15 @@ pub(super) async fn diagnostics_handler(
         crate::bun::diagnostics::collect_disk_usage(&storage_paths, first_observed_at)
     });
 
-    let cpu_throttling = local_cpu_throttling(&state, window_seconds, first_observed_at).await;
-    let latency = local_latency(&state, window_seconds, first_observed_at).await;
+    let auth = auth.as_deref();
+    let cpu_throttling = scope_instance_evidence(
+        local_cpu_throttling(&state, window_seconds, first_observed_at).await,
+        |row| crate::sesame::auth::authorize_scoped(auth, &row.app, &row.namespace).is_ok(),
+    );
+    let latency = scope_instance_evidence(
+        local_latency(&state, window_seconds, first_observed_at).await,
+        |row| crate::sesame::auth::authorize_scoped(auth, &row.app, &row.namespace).is_ok(),
+    );
 
     let observed_at = std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -357,6 +375,21 @@ pub(super) async fn diagnostics_handler(
     })
 }
 
+/// Keep the rows of per-instance evidence that `visible` allows. A source
+/// that couldn't be read says so to every caller.
+fn scope_instance_evidence<T>(
+    mut source: crate::bun::diagnostics::DiagnosticSource<Vec<T>>,
+    visible: impl Fn(&T) -> bool,
+) -> crate::bun::diagnostics::DiagnosticSource<Vec<T>> {
+    use crate::bun::diagnostics::DiagnosticSource;
+    if let DiagnosticSource::Available { value, .. } | DiagnosticSource::Degraded { value, .. } =
+        &mut source
+    {
+        value.retain(visible);
+    }
+    source
+}
+
 /// This node's instances' CPU throttling over the last `window_seconds`,
 /// from its metrics store (#2847).
 async fn local_cpu_throttling(
@@ -364,7 +397,9 @@ async fn local_cpu_throttling(
     window_seconds: u64,
     now: u64,
 ) -> crate::bun::diagnostics::DiagnosticSource<Vec<crate::bun::diagnostics::CpuThrottleEvidence>> {
-    use crate::bun::diagnostics::{DiagnosticSource, cpu_throttle_history, read_cpu_limits};
+    use crate::bun::diagnostics::{
+        DiagnosticSource, cpu_throttle_history, drop_departed_apps, read_cpu_limits,
+    };
     use crate::mayo::collector::{
         CPU_PERIODS_METRIC, CPU_THROTTLED_PERIODS_METRIC, CPU_THROTTLED_SECONDS_METRIC,
     };
@@ -405,10 +440,22 @@ async fn local_cpu_throttling(
             reason: "CPU throttling needs Linux cgroup v2's cpu controller".to_string(),
         };
     }
-    let limits = read_cpu_limits(&gather_statuses(state).await).await;
+    // A deleted app's counters stay in the store for the whole lookback;
+    // only apps with an instance here now are reported (#3369). Without the
+    // instance list, nothing is dropped: a stale row beats a missing one.
+    let statuses = local_statuses(state).await;
+    let limits = read_cpu_limits(statuses.as_deref().unwrap_or_default()).await;
+    let mut value = cpu_throttle_history(&rows, window_seconds, &limits);
+    if let Ok(statuses) = &statuses {
+        let present = statuses
+            .iter()
+            .map(|status| (status.namespace.clone(), status.app_name.clone()))
+            .collect();
+        value = drop_departed_apps(value, &present);
+    }
     DiagnosticSource::Available {
         observed_at: now,
-        value: cpu_throttle_history(&rows, window_seconds, &limits),
+        value,
     }
 }
 
@@ -479,6 +526,7 @@ pub(super) async fn desired_apps_handler(
     State(state): State<ApiState>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     directory: Option<axum::Extension<LeaderDirectory>>,
+    known: Option<axum::Extension<KnownMembers>>,
     headers: HeaderMap,
 ) -> Response {
     // Either marker means another node forwarded this read here; it is
@@ -490,7 +538,7 @@ pub(super) async fn desired_apps_handler(
     } else {
         DesiredAppsSource::Caller(directory.as_deref())
     };
-    match gather_desired_apps(&state, source).await {
+    match gather_desired_apps(&state, source, known.as_deref()).await {
         Ok(apps) => Json(filter_desired_apps_for_scope(apps, auth.as_deref())).into_response(),
         Err(error) => unavailable_response(error),
     }
@@ -502,9 +550,10 @@ pub(super) async fn desired_apps_handler(
 ///
 /// `live` names the cluster's live members; `None` when this node can't
 /// tell, and then no app is reported as waiting for its volume home.
-pub(super) fn council_app_evidence(
+pub(crate) fn council_app_evidence(
     desired: &crate::council::types::DesiredState,
     live: Option<&HashSet<String>>,
+    known: &LeaderKnowledge,
 ) -> Vec<crate::bun::diagnostics::DesiredAppEvidence> {
     let live_nodes = live.map_or(1, |live| live.len().max(1));
     let now_unix_secs = std::time::SystemTime::now()
@@ -526,6 +575,11 @@ pub(super) fn council_app_evidence(
                 .iter()
                 .find(|(app, _)| *app == app_id.to_string())
                 .map(|(_, replicas)| *replicas);
+            let home_heard_unix_ms = known
+                .home_heard_unix_ms
+                .get(app_id)
+                .copied()
+                .unwrap_or(now_unix_secs.saturating_mul(1000));
             crate::bun::diagnostics::DesiredAppEvidence {
                 moving_copies: crate::moves::moving_copies(&desired.moves, app_id),
                 app: app_id.name.clone(),
@@ -555,6 +609,12 @@ pub(super) fn council_app_evidence(
                     crate::cluster::orchestrate::volume_home_away(desired, app_id, spec, live)
                         .map(|node| node.0)
                 }),
+                volume_home_unheard: crate::cluster::orchestrate::volume_home_unheard(
+                    desired,
+                    app_id,
+                    spec,
+                    &known.labels_unheard_secs,
+                ),
                 unschedulable: desired.unschedulable.get(app_id).copied(),
                 volume_homes: crate::cluster::orchestrate::volume_homes(desired, app_id, spec)
                     .into_iter()
@@ -562,6 +622,7 @@ pub(super) fn council_app_evidence(
                     .collect(),
                 managed_volumes: crate::bun::volume_retirement::declared_managed_volumes(spec),
                 stopped: desired.stopped_apps.contains(app_id),
+                force_stopped_on: crate::cluster::drain::force_stopped_on(desired, app_id, spec),
                 rollout_failed: desired.rollouts.get(app_id).and_then(|rollouts| {
                     rollouts
                         .failed_for(&crate::meat::deploy_types::rollout_fingerprint(spec))
@@ -584,22 +645,21 @@ pub(super) fn council_app_evidence(
                         .scheduling
                         .get(app_id)
                         .and_then(|placements| placements.first())
-                        .map(|placement| {
-                            let epoch = desired.moves.epoch(&crate::moves::Replica {
-                                app: app_id.clone(),
-                                ordinal: placement.ordinal,
-                            });
-                            (&placement.node_id, epoch)
-                        }),
+                        .map(|placement| &placement.node_id),
                     now_unix_secs.saturating_mul(1000),
+                    home_heard_unix_ms,
                 )
                 .map(|mut standby| {
-                    (standby.withheld, standby.failover_stuck) =
-                        crate::standby::evidence::failover_evidence(
-                            desired,
-                            app_id,
-                            now_unix_secs.saturating_mul(1000),
-                        );
+                    let failover = crate::standby::evidence::failover_evidence(
+                        desired,
+                        app_id,
+                        home_heard_unix_ms,
+                        &known.fencing,
+                        live,
+                    );
+                    standby.withheld = failover.withheld;
+                    standby.failover_stuck = failover.stuck;
+                    standby.no_failover = failover.no_failover;
                     standby
                 }),
                 last_rehearsal: desired
@@ -645,6 +705,7 @@ pub(super) enum DesiredAppsSource<'a> {
 pub(super) async fn gather_desired_apps(
     state: &ApiState,
     source: DesiredAppsSource<'_>,
+    members: Option<&KnownMembers>,
 ) -> Result<Vec<crate::bun::diagnostics::DesiredAppEvidence>, String> {
     let apps = if let Some(council) = &state.council {
         if !confirmed_lease_leader(council).await {
@@ -676,7 +737,8 @@ pub(super) async fn gather_desired_apps(
             }
             None => None,
         };
-        council_app_evidence(&desired, live.as_ref())
+        let known = leader_knowledge(state, council, &desired, members).await;
+        council_app_evidence(&desired, live.as_ref(), &known)
     } else {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (response, receiver) = oneshot::channel();
@@ -693,6 +755,70 @@ pub(super) async fn gather_desired_apps(
         .map_err(|_| "desired-app query timed out".to_string())??
     };
     Ok(apps)
+}
+
+/// What the leader knows that the council's state doesn't say, for its
+/// evidence about standby copies.
+#[derive(Debug, Default)]
+pub(crate) struct LeaderKnowledge {
+    /// What the nodes' reports say of their fencing.
+    fencing: crate::standby::failover::FencingMap,
+    /// When each app with a standby was last heard from, on this node's
+    /// clock: its home's last lease renewal, or this leader's takeover. An
+    /// app that isn't here is judged as heard from now.
+    home_heard_unix_ms: HashMap<crate::meat::types::AppId, u64>,
+    /// The live nodes whose labels this node hasn't heard, each with how many
+    /// seconds ago it learned they're in the cluster.
+    pub(crate) labels_unheard_secs: HashMap<crate::meat::NodeId, u64>,
+}
+
+/// [`LeaderKnowledge`] now. Only a node that has just confirmed it leads may
+/// ask: what it heard means nothing once another node grants the leases.
+///
+/// It only reads. In a term the failover loop hasn't started counting in,
+/// every home counts as heard from now, until the loop's next round.
+pub(super) async fn leader_knowledge(
+    state: &ApiState,
+    council: &crate::council::CouncilNode,
+    desired: &crate::council::types::DesiredState,
+    members: Option<&KnownMembers>,
+) -> LeaderKnowledge {
+    let fencing = fencing_now(state);
+    let labels_unheard_secs = match members {
+        Some(members) => members.labels_unheard_secs(std::time::Instant::now()).await,
+        None => HashMap::new(),
+    };
+    let contacts = council.writer_contacts().lock().await;
+    let term = council.current_term();
+    let now = std::time::Instant::now();
+    let now_ms = crate::mustard::stats::now_unix_ms();
+    let home_heard_unix_ms = crate::standby::failover::candidates(desired, false)
+        .into_iter()
+        .map(|change| {
+            let silence = contacts
+                .silence_in_term(term, &change.replica(), now)
+                .as_millis();
+            let heard = now_ms.saturating_sub(u64::try_from(silence).unwrap_or(u64::MAX));
+            (change.app, heard)
+        })
+        .collect();
+    LeaderKnowledge {
+        fencing,
+        home_heard_unix_ms,
+        labels_unheard_secs,
+    }
+}
+
+/// What this node's reports say of each node's fencing, now: empty
+/// without an aggregator (every node then reads as not reported yet).
+pub(super) fn fencing_now(state: &ApiState) -> crate::standby::failover::FencingMap {
+    let now = tokio::time::Instant::now();
+    state
+        .aggregated_rx
+        .as_ref()
+        .map_or_else(Default::default, |reports| {
+            crate::standby::failover::fencing_map(&reports.borrow(), now)
+        })
 }
 
 /// Ask the leader's API for its desired apps.
@@ -715,16 +841,16 @@ async fn desired_apps_from_leader(
 }
 
 /// How a leader read names itself in its errors.
-struct LeaderRead {
+pub(super) struct LeaderRead {
     /// `the leader did not answer the {read} read in time`.
-    read: &'static str,
+    pub(super) read: &'static str,
     /// `could not read {what} from the leader`.
-    what: &'static str,
+    pub(super) what: &'static str,
 }
 
 /// GET `path` from the leader's API, marked as forwarded so the leader
 /// never forwards it again, and decode the answer.
-async fn read_from_leader<T: serde::de::DeserializeOwned>(
+pub(super) async fn read_from_leader<T: serde::de::DeserializeOwned>(
     state: &ApiState,
     council: &crate::council::CouncilNode,
     directory: Option<&LeaderDirectory>,

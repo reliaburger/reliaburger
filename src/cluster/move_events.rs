@@ -297,6 +297,7 @@ fn requested_event(record: &MoveRecord) -> MoveEvent {
         (true, 0 | 1) => ", with its volume".to_string(),
         (true, several) => format!(", with its {several} volumes"),
     };
+    // TODO(#3475): a scoped token reads the store's URL here, and in `from`, in its own events.
     let message = match &record.restore {
         Some(restore) => format!(
             "restore {} requested by {}: {} from the archives in {} to {}{volumes}, replacing \

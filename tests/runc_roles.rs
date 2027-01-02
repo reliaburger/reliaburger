@@ -525,6 +525,43 @@ fn signal_scoped_owners(root: &Path, scope: &str, signal: &str) {
     );
 }
 
+/// Remove the control-socket directories of the owners under `root` that
+/// no longer answer. An owner killed with SIGKILL can't remove its own, and
+/// it's in /tmp, outside `root`, so it would stay there for good (#3039).
+fn remove_dead_owner_sockets(root: &Path) {
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                directories.push(path);
+                continue;
+            }
+            if path.file_name().is_none_or(|name| name != "owner.json") {
+                continue;
+            }
+            let Ok(record) = std::fs::read(&path)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| {
+                    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+                })
+            else {
+                continue;
+            };
+            let socket = reliaburger::grill::process_owner::socket_path(&record);
+            if std::os::unix::net::UnixStream::connect(&socket).is_err()
+                && let Some(parent) = socket.parent()
+            {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
+    }
+}
+
 /// Stops every process owner under a root until dropped, so a failing
 /// test never leaves an owner stopped behind it.
 struct StoppedOwners<'a>(&'a Path, &'static str);
@@ -767,6 +804,7 @@ async fn a_seal_against_a_dead_owner_refuses_at_once() {
     let workload = RunningWorkload(pid);
     signal_owners(root.path(), "-KILL");
     wait_for_no_owners(root.path()).await;
+    remove_dead_owner_sockets(root.path());
     let started = std::time::Instant::now();
     let error = executor
         .seal(Duration::from_secs(30))
@@ -952,6 +990,7 @@ async fn a_seal_whose_owner_dies_before_the_drain_refuses_at_once() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     signal_scoped_owners(root.path(), "launcher/", "-KILL");
     wait_for_no_scoped_owners(root.path(), "launcher/").await;
+    remove_dead_owner_sockets(root.path());
     drop(helper_stopped);
     let resumed = std::time::Instant::now();
     // Asking again would take the drain's whole remaining 20 s or more;

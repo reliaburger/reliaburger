@@ -2088,7 +2088,7 @@ That was no surprise to the image. `mkosi.conf` lists the quickstart guest's pac
 
 We could have added Buildah. Its cost isn't only megabytes. Every package goes into both 1.1 GB `/usr` slots, a build pulls a toolchain image and writes layers to an eMMC we're counting writes on, and a multi-platform build on a 2 GB Atom is slow at best. A build also runs whatever `RUN` steps a Dockerfile holds, on the machines that keep the cluster's state. The appliance's whole pitch is that it does one job.
 
-So for 0.3.2 the appliance stayed without it, and the refusal learnt to name the ways out. bun keeps the message in one constant, `NO_BUILDER_ERROR`, rather than inline in the handler, so a test can hold it to its promises: it shows `docker push <node>:5050/<name>:<tag>`, points at `relish manual images`, and suggests adding a node with Buildah, since bun hands a build to any peer that reports it. A second test checks that the manual section it names exists, so a renamed heading can't leave the error pointing at nothing.
+So for 0.3.2 the appliance stayed without it, and the refusal learnt to name the ways out. bun builds the message in one function, `no_builder_error`, rather than inline in the handler, so a test can hold it to its promises: it shows `docker push <node>:5050/<name>:<tag>`, points at `relish manual images`, and suggests adding a node with Buildah, since bun hands a build to any peer that reports it. A second test checks that the manual section it names exists, so a renamed heading can't leave the error pointing at nothing.
 
 That was the interim fix. A tour whose first step needs a laptop with Docker isn't much of a tour, though, so in 0.3.3 we went back and priced Buildah properly, file by file rather than by reputation.
 

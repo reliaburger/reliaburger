@@ -228,6 +228,12 @@ machine reinstalls once per run, so a machine whose firmware tries the
 network first boots its new install afterwards rather than installing
 again. The log says so: `exit (reinstalled already in this run)`.
 
+**Don't reinstall a machine that has a council seat in a cluster you want to
+keep.** It would come back under its old name with an empty disk, and the
+cluster could lose a change it had accepted. Leave it switched off until its
+seat is gone: [When a node is gone for
+good](02_cluster-basics.md#when-a-node-is-gone-for-good) says how to check.
+
 A `--reinstall` run also writes down, in `netboot-installed.json`, when it
 installed each machine. If you start `--reinstall` again within 24 hours,
 say because the first run stopped, the machines it installed get exit
@@ -1175,10 +1181,12 @@ A `RUN` step runs on the node itself, under runc, with Buildah's own network
 (`podman0`, `10.88.0.0/16`) for steps that use one. So a Dockerfile's `RUN`
 steps run on the machines that hold the cluster's state, as on any other
 node. A multi-platform build runs a `RUN` step for the other architecture
-under emulation, which the appliance doesn't have. A Dockerfile that
-cross-compiles, as the burger's does, needs none. For one that doesn't, set
-`platform` to the architecture your nodes have
-([Images and volumes](11_images-and-volumes.md)).
+under emulation, which the appliance doesn't have. A build targets only the
+architectures your nodes have, so this comes up when they're mixed, or while
+a node is down or doesn't answer and the build covers both to be safe. A
+Dockerfile that cross-compiles, as the burger's does, needs no emulation. For
+one that doesn't, set `platform` to one architecture
+([Images and volumes](11_images-and-volumes.md#building-images)).
 
 ### Building elsewhere
 

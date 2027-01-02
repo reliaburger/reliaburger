@@ -173,11 +173,14 @@ mod tests {
             );
         }
         AggregatedState {
+            news: 0,
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports,
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         }

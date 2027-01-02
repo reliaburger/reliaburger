@@ -56,6 +56,7 @@ impl Default for DeployConfig {
             drain_timeout: Duration::from_secs(30),
             health_timeout: Duration::from_secs(60),
             auto_rollback: true,
+            max_failed_probes: None,
         }
     }
 }
@@ -552,6 +553,8 @@ The service test failed once more, in December, on a laptop busy with other buil
 
 An audit after the fix found the same pattern in more than twenty other places: Rust tests, a Python soak test, the appliance's boot check and a release smoke script, each taking a port from `bind(0)`, dropping it, and handing the number to something that bound it later. Some handed it to a child process, some bound it again themselves, and some relied on a dropped port staying dead so a connection to it would be refused. The rule now is short: never hand a released port to another process; lease it. The leasing helper moved from the integration tests' support code into `src/testkit/ports.rs`, so the crate's own unit tests can lease too, and the Python scripts take the same file lock, in the same range, through `leased_ports.py`. A port that must refuse connections is port 1, as `refused_address()` has been since #1844.
 
+The audit missed two. A sidecar test (#3394) wanted a health check that never passed, and pointed it at a port it had taken from `bind(0)` and dropped. In a coverage run, with eight tests at a time on a slow runner, the check passed: something else had been given that port and answered. Forcing the race, by binding the freed port in the helper itself, fails the test with the same message every time. The fix is port 1 again. The second was a test that drops a listener on purpose, so a probe that passed starts failing, and that needs a port that refuses only after a while. Port 1 can't do that, so that test now binds a leased port, which no other test can be handed once the listener goes.
+
 ### "Healthy" has to mean the app answered
 
 One more audit finding, and it's the one that would have hurt most in production. The opening of this chapter promised "health-check each new instance before moving on". The live path's version of that promise was a poll on `grill.state == Running` — the *runtime's* view. The process came up, the container didn't crash, so: healthy, publish the backend, retire an old instance. At no point did anyone ask the app the question the operator configured: does `GET /healthz` return 200?
@@ -569,6 +572,106 @@ The bound moved too. `health_timeout` defaulted to 60 seconds, so a database who
 The first version answered `health_timeout`, else the check's `startup_timeout`, written or not. Review found what that cost. With no `[deploy]` table, every app with a check waited the default 300 s window per replica, so a broken image held each replica for five minutes before it rolled back, and `relish apply --wait`, whose own default is also 300 s, said "not ready in time" at the very moment the rollback began. A blue-green set waited that long for every green replica; the leader's terminal timeout grew to hours. The 300 s default is how long a *running* instance gets to start before the node gives up on it. It isn't a deploy's patience.
 
 So the wait now takes `startup_timeout` only when the app wrote one, which says "this thing really is slow". Without it the deploy keeps a bounded wait: the old minute, or the time the check needs to pass once (`initial_delay`, `threshold_healthy` intervals and one `timeout`) if that's longer. Two guards sit around it. Validation refuses a `health_timeout` too short for the deploy's gate to see `threshold_healthy` passes from `initial_delay` (it probes every half second, or every interval for exec), because every deploy would roll back before its check could pass. And `apply --wait` without `--timeout` now takes `DeployConfig::rollout_bound`, each replica's wait and drain one at a time (all at once for blue-green), plus a minute, so the waiting command always outlives the rollout it's waiting for.
+
+### Saying what's wrong before giving up
+
+Ship a version with a wrong health path and the gate works: the old version serves, and a minute later the deploy rolls back. During that minute `relish apply --wait` said this, sixty times:
+
+```text
+[   4s] web: 1/1 running; 1 starting on node-1; finishing the rollout
+```
+
+The node had known the answer since the first probe, half a second in. It just hadn't told anyone (#3375). The instance's status carries an `InstanceHealth`, built from the counters the steady-state checks keep, and those checks don't run on a replacement: the deploy worker probes it privately, so the counters are empty and the status says "starting" and nothing else. The gate we built above is the reason the caller couldn't see.
+
+So the gate now tells the agent loop what it sees. `wait_instance_healthy` keeps a small `RolloutCheck` (when the wait began, its limit, the failed probes in a row and why the last one failed) and sends a copy after each probe, as one more `DeployOp`. It sends with `try_send`, which gives up at once if the channel is full. Every other `DeployOp` waits for its turn, but a deploy's `health_timeout` mustn't stretch because the loop is busy, and a dropped note costs nothing: the next probe sends another. The loop stores it on the instance and the status shows it as an `InstanceHealth` in the `starting` phase:
+
+```rust
+health: match (&instance.rollout_check, &instance.health_config) {
+    (Some(check), _) if instance.state == ContainerState::Starting => {
+        Some(check.health(now))
+    }
+    (_, Some(config)) => crate::bun::health::instance_health(
+        instance.state,
+        &instance.health_counters,
+        config,
+        now,
+    ),
+    (_, None) => None,
+},
+```
+
+This `match` takes a pair, a *tuple*, so one arm can look at both values at once, and `_` stands for "whatever's there". The `if` after the first pattern is a *match guard*: the arm applies only when the pattern fits and the condition holds. A check left on an instance that's no longer starting can't show up, whatever order the messages arrive in.
+
+An HTTP check used to say only that it was "answered with an error". `failure_words` now gives the status, `404`. That's a number the node read. The reason phrase beside it (`Not Found`) is text the app chose, and it stays out, for the reason chapter 1 gives: our words go in the status, the app's only where they're labelled. The same minute now reads:
+
+```text
+[   4s] web: 1/1 running; 1 starting on node-1, failing http port 8080 path /healthz: 404 (0s of 1m)
+```
+
+[Chapter 19](19-built-for-agents.md) shows what the command does with it.
+
+Why wait the minute at all, then? Because a slow starter's first probes look exactly the same. A JVM that needs forty seconds to open its port fails eighty probes and is fine. We could have guessed (a 404 is surely final, a refused connection isn't), but plenty of apps answer 404 or 503 while they load their routes, and guessing wrong rolls back a good version. The person who wrote the app knows. `[deploy] max_failed_probes = 10` says "this starts fast, ten in a row is enough", and it's off unless somebody writes it. The gate compares it with the count it keeps already, so the feature is a few lines:
+
+```rust
+pub fn gives_up(&self) -> bool {
+    self.max_failed_probes
+        .is_some_and(|most| self.failed_probes >= most)
+}
+```
+
+`is_some_and` is `Option`'s "there's a value, and it passes this test". With no limit set the answer is `false`, and there's no sentinel such as `0` for "unlimited" to forget about. Validation refuses a written `0`, because "give up after no failures" can't be what anyone meant.
+
+It covers a rollout's new instances only. A first deploy has nothing to roll back to, so its instances keep their `startup_timeout`. A rollback's own restores never give up early either: `HealthGate::restore` drops the limit, since the previous version is the one that worked, and giving up on it would leave the app short.
+
+`a_replacement_failing_its_check_says_so_in_its_status` drives both strategies with a responder that answers 404 and reads the status while the deploy is still going. `max_failed_probes_rolls_a_deploy_back_early_and_only_when_set` times the rollback with the limit and without it, and `a_slow_starter_inside_max_failed_probes_deploys` answers 503 three times, then 200, under a limit of four.
+
+### An exited process isn't a slow starter
+
+The gate had a bigger blind spot, and it took the agent gym to find it (#3444). Its crash-loop scenario deploys a `web` that prints `fatal: DATABASE_URL is not set` and exits after five seconds. Thirty-four seconds after that exit the instance read `starting`, with no pid, exit code 1 and no restarts, and `relish wtf` had nothing to say. What was everybody waiting for?
+
+The gate was waiting for a port. It asked the runtime whether the process runs once, before its first probe, and never again. After that a refused connection was a refused connection, whether the app was still loading or long dead. With a declared `[health]` that had been true since 0.1.0, but the wait was a minute, and it ended with "failed its health check", which sounds plausible. Then 0.4.0 gave every app with a `port` an implicit TCP check and five minutes to pass it (chapter 1), and a crash on startup turned into a five-minute outage.
+
+Couldn't the node's own supervision restart it? It watches every instance from `HealthWait` on, which is why a *first* deploy never had this bug. But a replacement stays `Starting` until the rollout is finalised, on purpose, so that a rollback can tear it down without a restart racing it. So the gate is the only thing looking, and it has to look at both:
+
+```rust
+tokio::select! {
+    biased;
+    exit = watch_for_exit(grill, id) => exited(exit),
+    outcome = probe_until_healthy(grill, id, spec, container_ip, gate, notes) => {
+        let Err(why) = outcome else {
+            return Ok(());
+        };
+        process_exit(grill, id).await.map_or(Err(why), exited)
+    }
+}
+```
+
+We met `select!` and `biased` in chapter 1: the first future to finish wins, and the other is dropped, which cancels it. With `biased` an exit wins over a probe that something else on the port happened to answer. The last line, which the real code bounds with a two-second `timeout` so that a hung runtime can't outlast the deploy's own limit, covers a race: an `exec` probe of a process that has just gone fails before the watch looks again, and we'd rather report the cause than the symptom. `map_or` takes the value for `None` first, then the function for `Some`.
+
+We had a choice here. Kubernetes restarts the new container with backoff and lets the rollout sit there until `progressDeadlineSeconds`, ten minutes by default. That forgives an app which exits once because its database wasn't up. It also means a bad deploy takes ten minutes to admit it. Ours already promised to stop a failed replacement at once and go back to what worked, and since nothing restarted a replacement before, no deploy that used to succeed fails now. It only fails sooner.
+
+A first deploy keeps its restarts, because there's nothing to go back to. What it lacked was the reason. The state sweep knew that the process had gone, and threw the exit code away. Now `Observed::Exited` carries a `ProcessExit`, the instance keeps it while it starts again, and the status and the `restart` event say `exited with code 1`. It would have been easier to leave the code in the status's `exit_code` field. We nearly did. But a cold move reads that field as proof that the process is gone before another node may write to its volume, and a stale one would have said so about a process that was running again. Before you make a field mean a little more, look at who reads it.
+
+`exit_while_starting.rs` in the agent's tests runs every kind of check against real processes, exiting early and late, with 0 and with 7, one replica and two. Before the fix all 28 rollouts took the full `health_timeout`; now they take under three seconds. `a_slow_starter_that_is_alive_still_deploys` opens its port two seconds late and must still pass.
+
+#### And after the gate?
+
+Fixing that left a question: who watches a replacement *between* its gate and the end of the rollout? Nobody did (#3451). With two replicas, the first could pass, exit a second later and stay down while the rollout retired the second old instance, called itself complete and only then noticed.
+
+So every replacement that has passed is watched until the rollout is over. A later gate has to wait for its own instance *and* for an exit of any earlier one, and we don't know how many there are until we run. `select!` takes a fixed list of branches. For a list built at run time there's `FuturesUnordered`, a collection of futures that yields each one's result as it finishes:
+
+```rust
+let mut exits: FuturesUnordered<_> = passed
+    .iter()
+    .map(|id| async move { (id, watch_for_exit(grill, id).await) })
+    .collect();
+```
+
+One trap: an empty `FuturesUnordered` yields `None` at once, which would read as "something exited" before any replacement had passed. With nothing to watch, `watch_passed` waits on `std::future::pending()`, a future that never finishes.
+
+Waiting isn't enough, because between two waits the loop also *acts*. It looks again just before it takes each old instance out of routing, so in a rolling deploy one exit costs at most the retirement already under way. We let that one finish. Putting a draining instance back into routing would need every node that has dropped it to take it up again, for an instance that may already have its stop signal. Starting the old version afresh is slower, but we already had it and its tests.
+
+Blue-green pays most for that choice. Blue drains all at once, so if green dies just after the switch, nothing serves until blue has drained, stopped and started again. `blue_green_serves_nothing_until_blue_has_drained_and_started_again` measures it. If you can't afford that gap, use rolling.
 
 ### Stop must wait for the process to actually exit
 
@@ -2028,7 +2131,7 @@ The council guards its own invariants too. Each app's record has a `generation`,
 
 The proptest is the one #1776 asked for, in the form the review led to. `rollouts_stay_in_budget_and_finish_through_supersedes` runs a model cluster of up to six nodes through forty rounds. Each round the operator may apply a new version with a different budget, roll back, or move a node out of the placement or back in; the leader records a release, plans an advance and has the council apply it; and every node acts on what it's handed: starts it, finishes it, fails and halts or rolls back, loses replicas or goes quiet. A deploy takes down what its own `[deploy]` table lets it, so a node mid-deploy really is down by that much. After every round the test checks that the council applied the leader's advance, that every node deploying anything but a first placement does it inside a step in flight that pays for what the deploy spends, and that the steps in flight stay within the budget, save what a superseded rollout carried over and one step alone. Then the failures stop, the operator applies one more version, and every node must end on it with the rollout closed. A planner that's safe because it never grants anything would pass the checks and fail the ending.
 
-A second review found the window the old 30-second grace had covered (#3081). A rollback re-targets a carried step at the version the node ran before, and the leader may still hold that node's report from *before* it picked up its old step: "v1, healthy". Ended on that report, the step frees its budget while the node deploys v2 with no step at all. The fix needs no clock. The leader keeps, in memory only, a note per carried step: the receive deadline of the node's report when it first saw the step, and how many newer reports have arrived since. Receive deadlines are monotonic instants on that leader, so the order is all it needs, and the second newer report was certainly sent after the leader saw the step. A carried step ends only after two. A new leader starts with an empty note, which costs two reports' wait and nothing else. `CarriedReports<K>` is generic over the report key for the test's sake: on a real leader `K` is a `tokio::time::Instant`, in the model a report counter. The model's nodes now report late, and on the code before the fix the proptest found the escape at once. The review of the fix found the count resting on an assumption the node didn't meet: a node mid-deploy reported nothing converged for the app. It did, in fact, until the deploy ended: the reconciler marked the app pending in its own checkpoint but told the agent only afterwards, so for minutes its reports went on saying "converged on v1, healthy", and the two newer reports the guard waited for said it too. One line closes it, a `publish_converged` right after the pending mark, with a reconciler test that reads what the node reports while a deploy runs. The model's nodes now report their old version until they publish, behind a switch the test sets to what the reconciler does; flipped, the proptest finds the escape again. It found a cousin too: a node whose report still shows nothing of the app, while it has in fact just started its first replica, was handed the new spec outright and rolled with no step. Such a node is now handed the current spec *held*, as a first placement only (`Release::FirstPlacement`), so a node that already runs something waits for its step.
+A second review found the window the old 30-second grace had covered (#3081). A rollback re-targets a carried step at the version the node ran before, and the leader may still hold that node's report from *before* it picked up its old step: "v1, healthy". Ended on that report, the step frees its budget while the node deploys v2 with no step at all. The fix compares no two machines' clocks. The leader keeps, in memory only, a note per carried step: the node's report when it first saw the step, and whether two newer ones have arrived since. Receive deadlines are monotonic instants on that leader, so the order is all it needs, and the second newer report was certainly sent after the leader saw the step. A carried step ends only after two. A new leader starts with an empty note, which costs two reports' wait and nothing else. (That the two were always a report interval apart turned out to matter too; see [the rule that was counting ticks](#the-rule-that-was-counting-ticks).) The model's nodes now report late, and on the code before the fix the proptest found the escape at once. The review of the fix found the count resting on an assumption the node didn't meet: a node mid-deploy reported nothing converged for the app. It did, in fact, until the deploy ended: the reconciler marked the app pending in its own checkpoint but told the agent only afterwards, so for minutes its reports went on saying "converged on v1, healthy", and the two newer reports the guard waited for said it too. One line closes it, a `publish_converged` right after the pending mark, with a reconciler test that reads what the node reports while a deploy runs. The model's nodes now report their old version until they publish, behind a switch the test sets to what the reconciler does; flipped, the proptest finds the escape again. It found a cousin too: a node whose report still shows nothing of the app, while it has in fact just started its first replica, was handed the new spec outright and rolled with no step. Such a node is now handed the current spec *held*, as a first placement only (`Release::FirstPlacement`), so a node that already runs something waits for its step.
 
 **The drain spends it too.** The ledger was built with a second spender in mind, and 0.4.1's drain is it ([#3098](https://github.com/reliaburger/reliaburger/issues/3098)). A drain moves replicas, not versions, so its steps are a second kind, `ReplicaStep`, kept beside the rollout in `AppRollouts::relocating` and committed in the same advance. `plan_advance` counts what they spend as replicas down before it looks at any node, and it grants no step to a node the drain is emptying: that node's replicas reach the new version by starting it on another node, as first placements. The two share the ledger, not the ceiling: the rollout checks it against the table the node rolls with, the drain against the app's own. Chapter 20, "Moving Day", walks through the drain's side.
 
@@ -2421,3 +2524,136 @@ Could we have matched on the error's text instead, `reason.contains("timed out")
 What about an inventory that never answers? The rollout doesn't wait for it any more, so there's nothing for it to time out. The old instance stays a deferred retirement for as long as the runtime is wedged. That's an owned, stopped instance with its address held, which is exactly right: until something proves which launch held that address, reusing it is the bug the producer release exists to prevent.
 
 The tests are in `src/bun/agent/tests/finalise_inventory.rs`. `a_rollout_completes_when_the_runtime_inventory_answers_late` rolls a one-replica app, rolling and blue-green, with an inventory slower than the loop's patience. The rollout completes with one replacement started, the old instance is deferred with its port held, a second tick that times out changes nothing, and the tick after the inventory answers releases the port. `a_rollout_completes_and_keeps_owning_the_old_instance_while_the_inventory_never_answers` keeps the inventory slow throughout and checks that the rollout finishes within a bound, that it started one replacement, and that a later rollout doesn't count the deferred instance among those to replace. `a_rollout_with_a_prompt_inventory_retires_the_old_instance_at_once` is the control: a prompt inventory retires the old instance in the finalisation, as before. Both slow-inventory tests failed on the old code with the soak's error.
+
+## Where do the seconds go?
+
+Change one environment variable, run `relish apply --wait`, and the new version is up in a tenth of a second. The command comes back several seconds later. On a cluster where every other step is fast, what's it waiting for?
+
+For a person that's a sip of coffee. For an agent trying its fifth fix in a row it adds up. So before touching any timer we built a stopwatch ([#3373](https://github.com/reliaburger/reliaburger/issues/3373)): `scripts/release/edit_to_verdict.py` makes one edit after another and says which wait took the time.
+
+The first version of the question was "how long does wait 4 take?", with a list of nine waits read out of the code. It doesn't work, because the waits overlap: news of a healthy replacement travels in a state report, a leader tick and a placement poll, and all three are waits of their own. Add up a list like that and you get more than the whole. So the script measures *stages* instead. A stage starts exactly where the last one ended, so the stages of an edit add up to its total by construction, and each stage says which waits it belongs to.
+
+What marks the end of a stage? We didn't want to add tracing to the product just to time it, so the script watches what's already there: the rollout record, the app's status and the service's backends on each node, each polled every 20 ms, plus Bun's own log line for the grant. One boundary had no witness. Nothing told you when a node's state report reached the leader. The leader knew, because it stamps each report as it comes in, so `GET /v1/cluster/capacity` now gives the report's age:
+
+```rust
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub report_age_ms: Option<u64>,
+```
+
+The stamp is a `tokio::time::Instant`, a point on a clock that only counts forwards and means nothing to another machine. That's why the field is a duration and not a time: "3 seconds ago" survives a trip over the network. Our first version gave the time left until the report counts as stale instead, because the leader already published that deadline. It worked, and it was the wrong field: to get an arrival out of it you had to know the cluster's `stale_report_timeout_secs`, and the script had the default of 30 s written into it. An answer that only makes sense next to a setting you have to look up isn't an answer.
+
+Some boundaries stay hidden, and the first run on runc taught us which. The status says "starting" for a replacement until its whole deploy ends, so the moment its check passes can't be seen; we take the report that named it instead. It says "stopping" for the old instance just as long, but the process id disappears when the process does. And journald hands lines to a follower up to a quarter of a second late, which made the leader's grant look later than the work it had granted. There the script counts back from the rollout's end, by the journal's own stamps. Where two waits still share a stage, the table says "at most".
+
+### Don't measure in step with the thing you measure
+
+Our first loop made each edit the moment the last one finished. But an edit finishes just after a leader tick, so the next one always met the timers at the same point of their periods, and the numbers came out beautifully consistent and wrong. The script now pauses for a random time, up to ten seconds, before each edit. Ten is a multiple of all three periods on the path (5, 2 and 1 s), so an edit is as likely to meet each timer early as late.
+
+Watching costs something too. A few edits in every run are made with the watchers off, and the record prints both, so you can see whether the stopwatch slowed the runner down.
+
+Random pauses weren't enough, though. The leader's tick and the node's placement poll have the *same* period, so how far apart they fall is settled when Bun starts and hardly changes after that. Four boots of Bun on one node gave median edits of 17, 9, 9 and 10 seconds. Twenty edits on one boot are a sample of one, whatever the table says. The script can merge the runs of several clusters into one table, and that's the table to trust.
+
+### Waits that don't subtract
+
+The state report takes 5 s, the drop takes 2: so making the drop instant saves 2 s, right? On our first cluster it would have saved nothing. On runc the leader needs two reports from the node, one that names the new instance and one that says the step is finished, and in all 40 edits of that first run they arrived 5.00 s apart. The routing, the drop, the drain and the address release all happen between the two and finish early. They're passengers waiting for the same bus. On a slower boot they seem to have arrived just after the bus had gone, and the same few seconds cost a whole extra period. That's why each change to this path has to be measured whole, never worked out from a table.
+
+### What did the other side prove?
+
+Comparing with Kubernetes needs the same care. `kubectl rollout status` says the new pod is available. `relish apply --wait` says the old instance has stopped and every node routes to the new one. Those are different claims, and dividing one time by the other gives a number that means nothing. So on both, the script also asks the app's service from every node, all the time, and keeps the first answer with the new value and the last with the old. That's what a user of the service would notice, and it doesn't depend on anybody's idea of "done". The first try showed why it matters: on k3s the verdict came after 0.6 s, and the first new answer after 1.8.
+
+### Two kinds of edit
+
+Here's one we didn't expect. On the process runtime an app with a port stops before it starts, because two processes can't share a host port ([one port, one listener](#one-port-one-listener)). Its rollout never waits for a replacement to be routed before the old instance goes, never asks other nodes to drop the old one and never releases an address. Three of the nine waits only exist when the replacement starts first, which is what happens on runc. So a number from a loopback cluster on a laptop, which is how we'd been timing this, can't stand in for the default runtime.
+
+The tests (`scripts/release/test_edit_timeline.py`) feed the arithmetic made-up timelines, one of each kind. They check that the stages add up to the whole, that a wait which can't happen prints `n/a` rather than a flattering zero, and that a boundary nobody saw joins the two stages around it, named as such, instead of being guessed. The numbers themselves are in the dated records in `docs/qualification/`.
+
+## Say it when it happens
+
+The stopwatch gave a clear answer. The longest wait of an edit was the node's state report: every five seconds, and an edit on runc waits for two of them. The first tells the leader the replacement is healthy. The second tells it the node has finished.
+
+So why not send the report when there's something to say ([#3374](https://github.com/reliaburger/reliaburger/issues/3374))? It sounds like a one-line change, and the sending nearly is. What took the thinking is everything that had come to rely on reports arriving every five seconds, without ever saying so.
+
+### A hint, with a timer behind it
+
+The agent knows when something happened. The report worker, a separate task, does the sending. Between them sits a `tokio::sync::Notify`:
+
+```rust
+if self.report_news.end_turn(instances) {
+    wake.notify_one();
+}
+```
+
+`Notify` carries no data, only "wake up". If the worker is waiting, it wakes. If it's busy sending, the `Notify` remembers one wake-up, and only one, however often `notify_one` is called meanwhile. In Go you'd write a channel of capacity one and a `select` with an empty `default`; here it's a type. That's the coalescing we want, and it comes from what the message means. The worker never learns *what* changed. It asks the agent for the whole current state, as it always did, so twenty changes need one report and not twenty.
+
+The timer stays, and it doesn't move when an early report goes out. That's the rule for every wake-up in this chapter: **the wake-up makes it fast, the timer makes it right**. Lose the wake-up, drop the early report on the network, forget to call `notify_one` in some corner of the agent, and the cost is five seconds. Without a timer behind it, each of those would be a node the leader has the wrong idea about for good.
+
+A failed early report isn't retried either. The worker goes quiet until the timer's next report gets through. Retrying sounds more helpful, but the sender backs off after a failure, up to four seconds, and an eager retry just before a tick would have the tick's own attempt refused. Fast paths mustn't make the slow path slower.
+
+### What counts as news?
+
+Our first list had everything in it: an app starting, stopping, its capacity, its restarts. Then we asked of each one who's waiting for it. An instance that starts serving, yes: the leader routes to it, and the rollout waits for that. An instance in trouble, yes. A version the node has finished deploying, yes. An old instance stopping? The leader ordered that, and it gains nothing by hearing it sooner. So one edit wakes the worker twice, and the steps between ride along.
+
+A capacity refusal ("I've no room for this") is the odd one out. Somebody *is* waiting for it. But a node forgets a refusal once the leader takes the placement away, so on a full cluster the leader tries one node after another, and the report interval is what paces it. We left that one on the timer.
+
+### An app that flaps
+
+An app whose health check passes and fails ten times a second has news twenty times a second. And what happens when a thousand nodes get news at once? `EarlyBudget` is a *token bucket*: a node may save up a few early reports, and earns new ones slowly. The size depends on the cluster. A node in a small one earns two a second. From 100 nodes up, each node earns less the more of them there are, so that the whole cluster never earns more than 200 a second, which is what the timers of 1,000 nodes send anyway.
+
+You don't need a counter, or a task that refills it. One instant will do, the moment the bucket would be full again:
+
+```rust
+pub(super) fn spend(&mut self, now: Instant, nodes: usize, report_interval: Duration) {
+    let from = self.full_at.map_or(now, |full_at| full_at.max(now));
+    self.full_at = Some(from + period(nodes, report_interval));
+}
+```
+
+Each report pushes that moment one period further away, and time brings it closer for free. A node that has run out doesn't drop its news: it waits for the next token or the timer, whichever is first. So the worst a flapping app can do to a deploy on its node is to make it as slow as it used to be.
+
+### The rule that was counting ticks
+
+Then the hard part. We went through every reader of the reports and asked what it takes from their *timing*. Most take nothing: they act on one report, and a tick could always have landed at any moment, so an early report only adds moments that were already possible.
+
+One reader counts. A rollout step carried over from a superseded rollout ends only after two reports newer than the one the leader held when it first saw the step ([#3081](https://github.com/reliaburger/reliaburger/issues/3081)). The argument was that the second one must have been sent after the leader saw the step. It still holds, but it isn't enough, and the code never said so. The node may have asked for its placement just before the step was carried, and the answer, with the old version in it, may still be on its way. With a timer, the second report came five seconds after the first, and five seconds is plenty for that answer to land. With early reports, both can come within a tenth of a second, both honest, both saying "v1, healthy", and a moment later the node starts on v2 with no step to pay for it.
+
+Nobody had written down that the rule needed the five seconds. Now the code asks for them: the second report must come nine tenths of a report interval after the first (not the full interval, because two ticks are never exactly five seconds apart).
+
+Measured by which clock? By both machines' clocks, without ever comparing one with the other. The leader compares two receipts on its own monotonic clock. And it compares the two collection times in the reports with each other, both of them the node's. The receipts alone would be fooled by a report that got stuck on the way for five seconds. The collection times alone would be fooled by a node whose clock jumped.
+
+### Would the model have caught it?
+
+The rollout's property test hadn't caught #3081 at first, because in its model reports arrived instantly. It wouldn't have caught this one either: reports were late by then, but placement answers weren't. So the model got the missing delays. A report is now up to two rounds on its way, an answer up to five, and a node reports on its timer every five rounds and early whenever it likes.
+
+The first attempt at that passed with the old rule, which was a surprise. The answers in it took three rounds at most, and the leader needs four to see a step and then count two reports, so the race we were after couldn't happen. A property test only checks the worlds its strategies can build! With slower answers, and half of them as slow as they get, the old counting rule has a node deploying outside its budget within a few hundred cases, and the new one doesn't.
+
+Look for the clock in your own model when you test something distributed. If everything arrives at once in there, you've tested the easy half.
+
+### And the leader looks up
+
+A report that arrives early is no use if the leader reads it two seconds later. Its scheduling loop ticks every two seconds, and a rolling deploy waits for that tick three times: to grant the step, to route to the replacement, to finish the rollout. So the loop got a second way to start:
+
+```rust
+let capacity_request = tokio::select! {
+    _ = shutdown.cancelled() => break,
+    _ = tick.tick() => None,
+    Some(request) = capacity_requests.recv() => Some(request),
+    () = wake.woken() => None,
+};
+```
+
+`select!` waits for several futures, takes the first to finish and **drops the others**. That last part deserves a moment. In Go, the cases you don't take in a `select` are channels, and nothing happens to them. In Rust they're half-run functions, and dropping one throws its local variables away. If `woken` had noticed some news, kept that in a local and then lost the race to the tick, the news would be gone. So it keeps what it knows in `self`, and there's a test that drops it half-way. The word to look for in a crate's documentation is *cancel safe*.
+
+Here the tick rule is easier to break than it was on the node. A thousand nodes send two hundred reports a second, and a pass over a cluster that size is real work, so the leader can't look up for each one. It compares a report with the same node's last one, and only wakes if something new serves, has failed or has finished deploying. And what if there's always news? After each pass, the loop rests four times as long as the pass took before it lets another early one in. That bounds the cost to a fifth of the loop's time without anybody having to know how long a pass takes on a cluster we've never seen.
+
+The other trap was the leader waking itself. Every pass may write to Raft: placements, endpoints, rollout steps. If a write counted as news, one deploy would keep the loop running for ever. So only a spec that somebody *else* commits counts.
+
+We also nearly let a question swallow the answer. `relish` can ask the same loop for a forecast ("would this fit?"), and that runs a pass too, one that stops before it places anything. Our first version marked all news as handled whenever a pass began. A forecast that came in right behind a new spec would have put that spec back on the tick. No test caught it; reading the loop again from top to bottom did, and now there's a test.
+
+Our tests for all this were green while the thing didn't work. They wrote an app spec straight to the council and watched the leader wake. But `relish apply` never writes a bare spec. It wraps it in a *fence*, an entry that says "apply this only if the policies are still the ones I checked", and GitOps and `relish scale` have wrappers of their own. The list of what wakes the leader named the spec and not the wrappers, so a real apply still waited for the tick. A reviewer saw it. The lesson isn't about fences: a test that enters below the door your users come in by can't tell you whether the door opens. The test of the whole loop goes through the API now.
+
+### What's left
+
+Being quick also took away some luck we didn't know we had. One of our tests applied an app with three replicas as soon as a leader was elected, before the other two nodes had joined. The old tick was usually slow enough to let them in. The new leader wasn't: it put all three replicas on the only node it knew, itself. It can't wait for machines nobody has told it about, so our first thought was to make the test wait and put a warning in the manual. Then we counted. With the early wake, the test put everything on one node in most of its runs; on the tick alone, in none. Two seconds of luck turned out to be worth keeping. So for ten seconds after an election a new spec waits for the tick again, while a report still wakes the leader at once, because a failover needs that. The review found a hole in that as well: the loop learns that it leads from its own pass, up to two seconds late, and a spec arriving in between woke the very pass that noticed. So `specs_from` is an `Option<Instant>`, and `None` means "not known to lead: wait for the tick". The warning stays in the manual, since the tick is only luck. What mustn't happen is the same thing after an election in a cluster that's been running for months. There the new leader knows its nodes from gossip and holds off until they've reported, woken early or not, and `a_new_leader_places_nothing_early_while_a_node_it_knows_has_not_reported` keeps it that way.
+
+An edit still doesn't get faster by everything those waits used to cost, because they overlap. Get the report there early and have the leader act on it at once, and the edit waits for the node's next placement poll, which comes every two seconds too. The leader's tick and that poll had been running in step, so for a part of each edit we've only swapped one wait for the other. That poll is what an edit waits for most now.
+
+The stopwatch had something to learn too. It credits a stage to the last report before the leader acts. When the timer's own report happens to land just before a tick, that hides the early one that came well before it. So for the report's own delay we went back to the raw samples. Change what a tool measures, and it's worth checking that the tool still measures it.

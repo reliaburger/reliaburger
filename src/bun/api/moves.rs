@@ -5,6 +5,7 @@
 //! only resolves which replica the operator means. Reports are the nodes'
 //! own, under their service identity, and live in the leader's memory.
 
+use super::node_info::{DESIRED_APPS_FORWARDED_HEADER, LeaderRead, read_from_leader};
 use super::*;
 
 use crate::moves::node::NodeReports;
@@ -309,22 +310,22 @@ pub(super) async fn volumes_failover_handler(
     }
     // Never onto a node that says it can't stop the app if its owner dies
     // (#3284).
-    let fences = state.aggregated_rx.as_ref().and_then(|rx| {
-        rx.borrow()
-            .capabilities
-            .get(&change.to)
-            .map(|report| report.capabilities.writer_lease)
-    });
-    if fences != Some(true) {
-        return refuse(
-            StatusCode::CONFLICT,
+    let fencing = super::node_info::fencing_now(&state);
+    let target = crate::standby::failover::TargetFencing::of(&fencing, &change.to);
+    if let Some(reason) = target.reason(&change.to) {
+        let why = if reason.waits_for_report() {
+            // A leader that has just taken over hears each node afresh
+            // (#3363).
             format!(
-                "{} hasn't said it can stop the app if its workload owner dies (rootless runc \
-                 and host processes outside a cgroup can't), so the app can't run there under \
-                 its writer lease",
+                "{} hasn't reported to this leader yet whether it can stop the app if its \
+                 workload owner dies, as its writer lease needs; a new leader hears every \
+                 node within seconds, so try again shortly",
                 change.to
-            ),
-        );
+            )
+        } else {
+            format!("{reason}, so the app can't run there under its writer lease")
+        };
+        return refuse(StatusCode::CONFLICT, why);
     }
     change.requested_by = auth
         .as_deref()
@@ -738,16 +739,90 @@ pub(super) async fn restore_request_handler(
 }
 
 /// `GET /v1/moves` — every move in flight and the last ones that ended,
-/// newest first.
-pub(super) async fn moves_handler(State(state): State<ApiState>) -> Response {
+/// newest first. A caller scoped to some apps or namespaces reads the moves
+/// of the apps in its scope ([`scope_moves`]).
+///
+/// The leader answers from the council's state, and any other node forwards
+/// the read to it, as `/v1/diagnostics/apps` does (#3367). A node outside
+/// the council has an empty state machine, and a follower's can lag, so
+/// either would leave out the failover that says an archive is stale. When
+/// no leader can answer it's a 503: the moves are unknown, not none. A node
+/// with no council has none.
+pub(super) async fn moves_handler(
+    State(state): State<ApiState>,
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    directory: Option<axum::Extension<LeaderDirectory>>,
+    headers: HeaderMap,
+) -> Response {
     let Some(council) = &state.council else {
         return Json(MoveListing { moves: Vec::new() }).into_response();
     };
-    let mut moves: Vec<MoveRecord> = council
-        .read_desired(|desired| desired.moves.records.values().cloned().collect())
+    let moves = if confirmed_lease_leader(council).await {
+        let mut moves: Vec<MoveRecord> = council
+            .read_desired(|desired| desired.moves.records.values().cloned().collect())
+            .await;
+        moves.reverse();
+        moves
+    } else if headers.contains_key(DESIRED_APPS_FORWARDED_HEADER)
+        || headers.contains_key(LEADER_FORWARDED_HEADER)
+    {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this node was named the leader but isn't; retry once the election settles",
+        );
+    } else {
+        let read = read_from_leader::<MoveListing>(
+            &state,
+            council,
+            directory.as_deref(),
+            "/v1/moves",
+            LeaderRead {
+                read: "moves",
+                what: "the moves",
+            },
+        )
         .await;
-    moves.reverse();
-    Json(MoveListing { moves }).into_response()
+        match read {
+            Ok(listing) => listing.moves,
+            Err(error) => return refuse(StatusCode::SERVICE_UNAVAILABLE, error),
+        }
+    };
+    // The forwarded read carries the node's own token, so the leader answers
+    // it whole: this node filters for the caller (#3461).
+    Json(MoveListing {
+        moves: scope_moves(moves, auth.as_deref()),
+    })
+    .into_response()
+}
+
+/// Trim `moves` to what `auth` may see.
+///
+/// An unscoped caller, the bootstrap window and the service principal see
+/// every record whole. A scoped caller sees the moves of the apps its scope
+/// allows, with what `GET /v1/status` and `GET /v1/fault` show it about its
+/// own apps: the nodes, the volumes' mount paths and who asked. A restore's
+/// source is left out: the object store and the archive keys are the
+/// cluster's backup store, and the home an operator stated is off is a fact
+/// about a node. So is a restore's `reason`, free text that can quote
+/// either. The record still says `mode: restore`.
+fn scope_moves(
+    mut moves: Vec<MoveRecord>,
+    auth: Option<&crate::sesame::auth::AuthContext>,
+) -> Vec<MoveRecord> {
+    if crate::sesame::auth::require_unscoped(auth).is_ok() {
+        return moves;
+    }
+    moves.retain(|record| {
+        let app = &record.replica.app;
+        crate::sesame::auth::authorize_scoped(auth, &app.name, &app.namespace).is_ok()
+    });
+    for record in &mut moves {
+        if record.mode == crate::moves::MoveMode::Restore {
+            record.restore = None;
+            record.reason = None;
+        }
+    }
+    moves
 }
 
 /// `POST /v1/moves/{id}/cancel` — cancel a move before activation (admin

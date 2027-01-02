@@ -2,8 +2,8 @@
 copy that stays within its window, and an alert that says when it doesn't.
 
 sustained/features/standby.sh puts the volumes of nodes 1 and 3 on Btrfs,
-applies soak-standby (a write ledger on a managed volume, `max_loss = "2m"`,
-so a copy a minute, sustained/node-loss.sh) once the cluster runs, and
+applies soak-standby (a write ledger on a managed volume, `max_loss = "3m"`,
+so a copy every 90 s, sustained/node-loss.sh) once the cluster runs, and
 collects at every settle and heavy check:
 
   standby-samples.jsonl  one line a check: {"t", "window" (a fault window
@@ -18,11 +18,12 @@ collects at every settle and heavy check:
                          cleared=S|- ok|fail DETAIL`
 
 What it proves, for the features page's standby row: outside fault windows
-the copy is never older than `max_loss` for longer than STALE_GRACE (a
-fault, or the probe, may make it stale; it must be current again within a
-copy interval or two); `standby_stale` fires whenever the copy has been past
-its window for ALERT_LAG, and doesn't stay firing once it's back; and a cut
-standby's alert fires and clears (the probe).
+the copy is never late (the product's `stale`: too old for the leader to fail
+over onto by itself, or soon to be) for longer than STALE_GRACE (a fault, or
+the probe, may make it so; it must be current again within a copy interval or
+two); `standby_stale` fires whenever the copy has been late for ALERT_LAG,
+and doesn't stay firing once it's back; and a cut standby's alert fires and
+clears (the probe).
 
 Every check here is new in 0.4.2's gate, so the lane is on probation, as
 0.4.0's and 0.4.1's new lanes were (maintainer decision, 5 December 2026).
@@ -41,15 +42,24 @@ APP = "soak-standby"
 # failover make it stale on purpose. The failover lane leaves it to this one.
 WTF_RESOURCES = ("app.soak-standby/default",)
 
-# The app's window, as standby.sh applies it: a copy every minute.
-MAX_LOSS = 120
-# How long a copy may stay past its window outside fault windows: the copy
+# The app's window, as standby.sh applies it: a copy every 90 s.
+MAX_LOSS = 180
+# How long a copy may stay late outside fault windows: the copy
 # after a fault comes within one interval (max_loss / 2) and a retry (30 s);
 # the rest is slack for a seeding after a failover.
 STALE_GRACE = MAX_LOSS + 300
-# standby_stale is held 60 s and evaluated every 30 s; this is both and a
-# minute's slack.
-ALERT_LAG = 150
+# standby_stale has no hold, but metrics are collected every 10 s and a rule
+# fires on its second evaluation, 30 s apart; this is those and a minute's
+# slack.
+ALERT_LAG = 130
+
+
+def late_after(max_loss):
+    """The age at which a copy is late, in seconds: src/standby/spec.rs's
+    late_copy_ms (test_soak_feature_standby.py pins both to one table)."""
+    interval, too_old = max_loss / 2, max_loss - 60
+    warned = too_old - max(70, (too_old - interval) / 2)
+    return warned if warned >= interval + 20 else too_old
 
 
 def bump(state, key, by=1):
@@ -85,13 +95,14 @@ def judge_sample(state, sample):
         return found
     window = bool(sample.get("window"))
     max_loss = standby.get("max_loss_secs") or MAX_LOSS
+    late = late_after(max_loss)
     age = standby.get("copy_age_secs")
-    stale = standby.get("state") in ("stale", "lost") or (isinstance(age, int) and age > max_loss)
+    stale = standby.get("state") in ("stale", "lost") or (isinstance(age, int) and age > late)
     if isinstance(age, int):
         state["age_max"] = max(state.get("age_max", 0), age)
         if not window:
             state["quiet_age_max"] = max(state.get("quiet_age_max", 0), age)
-    # A copy past its window outside fault windows, for too long.
+    # A copy late outside fault windows, for too long.
     if stale and not window:
         since = state.setdefault("stale_since", at)
         if at - since > STALE_GRACE and not state.get("stale_reported"):
@@ -99,7 +110,7 @@ def judge_sample(state, sample):
             bump(state, "stale_failures")
             found.append(sustained_check.finding(
                 "standby-stale", "fail",
-                f"the copy has been past its {max_loss} s window outside fault windows for {at - since} s "
+                f"the copy has been late (over {late:.0f} s) outside fault windows for {at - since} s "
                 f"(state {standby.get('state')}, age {age if age is not None else '-'} s, standby "
                 f"{standby.get('node') or '-'})", sample.get("home")))
     else:
@@ -108,22 +119,22 @@ def judge_sample(state, sample):
     alert = sample.get("alert")
     if alert not in ("firing", "pending", "inactive"):
         return found
-    # The alert must fire once the copy has been past its window long enough.
-    if isinstance(age, int) and age > max_loss + ALERT_LAG and alert != "firing":
+    # The alert must fire once the copy has been late long enough.
+    if isinstance(age, int) and age > late + ALERT_LAG and alert != "firing":
         bump(state, "alert_missing")
         found.append(sustained_check.finding(
             "standby-alert", "fail",
-            f"standby_stale is {alert} with the copy {age} s old, {age - max_loss} s past its window",
+            f"standby_stale is {alert} with the copy {age} s old, {age - late:.0f} s after it was late",
             sample.get("home")))
-    # And not stay firing once the copy is back inside it.
-    if alert == "firing" and isinstance(age, int) and age <= max_loss:
+    # And not stay firing once the copy is back.
+    if alert == "firing" and isinstance(age, int) and age <= late:
         since = state.setdefault("firing_since", at)
         if at - since > ALERT_LAG and not state.get("firing_reported"):
             state["firing_reported"] = True
             bump(state, "alert_stuck")
             found.append(sustained_check.finding(
                 "standby-alert", "fail",
-                f"standby_stale still fires {at - since} s after the copy came back inside its window "
+                f"standby_stale still fires {at - since} s after a fresh copy came "
                 f"({age} s old)", sample.get("home")))
     else:
         state.pop("firing_since", None)
@@ -207,13 +218,13 @@ def gates(state, metadata, elapsed):
     owed = probes_owed(metadata)
     return [
         dict(feature="Standby copies",
-             check=f"outside fault windows the copy is never past max_loss for more than {STALE_GRACE} s",
+             check=f"outside fault windows the copy is never late for more than {STALE_GRACE} s",
              observed=f"{get('samples', 0)} samples, oldest copy {get('quiet_age_max', '-')} s outside windows "
                       f"({get('age_max', '-')} s in all), {get('stale_failures', 0)} stale",
              required="≥ 1 sample, 0 stale",
              verdict="PASS" if get("samples") and not get("stale_failures") else "FAIL"),
         dict(feature="Standby copies",
-             check="standby_stale fires when the copy is past its window, clears when it's back, "
+             check="standby_stale fires when the copy is late, clears when it's back, "
                    "and the stale probe sees both",
              observed=f"{get('probes_ok', 0)} probes passed, {get('probes_failed', 0)} failed; "
                       f"{get('alert_missing', 0)} missing, {get('alert_stuck', 0)} stuck",

@@ -90,6 +90,29 @@ pub enum RestartCause {
     IdentityMissing,
 }
 
+/// A process's end, as the runtime reported it, worded the same wherever
+/// it's shown: `exited with code 1`, or `exited` when the runtime couldn't
+/// say with what.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessExit {
+    /// Its exit code, if the runtime knows it.
+    pub code: Option<i32>,
+}
+
+impl std::fmt::Display for ProcessExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.code {
+            Some(code) => write!(f, "exited with code {code}"),
+            None => f.write_str("exited"),
+        }
+    }
+}
+
+/// What a failed rollout's reason says after how its replacement exited:
+/// `web-g1-0 exited with code 1 before it was ready`. `relish apply --wait`
+/// reads the exit back out of it.
+pub const EXITED_BEFORE_READY: &str = " before it was ready";
+
 /// The decision a restart records: `rule`, the instance, which attempt this
 /// is, the budget and the backoff it waited out. `attempt` is the restart
 /// count after the restart, so the backoff is the one for the count before.
@@ -118,6 +141,14 @@ pub fn restart_limit(policy: &RestartPolicy) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exit_says_its_code_when_the_runtime_knows_it() {
+        let words = |code| ProcessExit { code }.to_string();
+        assert_eq!(words(Some(0)), "exited with code 0");
+        assert_eq!(words(Some(137)), "exited with code 137");
+        assert_eq!(words(None), "exited");
+    }
 
     #[test]
     fn a_restart_decision_names_the_backoff_it_waited_out() {

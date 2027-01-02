@@ -36,20 +36,26 @@ use task_harness::TestTasks;
 /// paths can be exercised as the system principal.
 const TEST_SERVICE_TOKEN: &str = "rbrg_test_service_token";
 
-/// Optional pieces for the harness: a council, a membership table, a
-/// builder-capability view and the local registry port.
+/// Optional pieces for the harness: a council, a membership table and the
+/// local registry port.
 #[derive(Default)]
 struct HarnessOptions {
     council: Option<Arc<CouncilNode>>,
     node_name: Option<String>,
     membership: Option<Vec<NodeMembershipInfo>>,
-    builder_nodes: Vec<String>,
     registry_port: u16,
     pickle_catalog: Option<Arc<RwLock<reliaburger::pickle::types::ManifestCatalog>>>,
     require_signatures: bool,
     /// Build settings; the gated Buildah tests give each harness its own
     /// Buildah storage so they can inspect what a build left behind.
     build_settings: Option<reliaburger::bun::build_runner::BuildSettings>,
+    /// The architecture this node reports, as `std::env::consts::ARCH`
+    /// spells it. Empty when unset, which is a node that doesn't know.
+    architecture: String,
+    /// Members gossip has declared dead.
+    down: Vec<NodeMembershipInfo>,
+    /// Binds an applied image's tag to the digest the catalogue holds.
+    binder: Option<reliaburger::pickle::binding::ImageBinder>,
 }
 
 struct Harness {
@@ -59,9 +65,16 @@ struct Harness {
 
 impl Harness {
     async fn start(options: HarnessOptions) -> Self {
+        Self::start_on(ProcessGrill::new(), options).await
+    }
+
+    /// A node whose workloads run on `grill`.
+    async fn start_on<G>(grill: G, options: HarnessOptions) -> Self
+    where
+        G: reliaburger::grill::Grill + Clone + 'static,
+    {
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let shutdown = CancellationToken::new();
-        let grill = ProcessGrill::new();
         let port_allocator = PortAllocator::new(44000, 45000);
         let agent_shutdown = shutdown.clone();
         let mut agent = BunAgent::new(grill, port_allocator, cmd_rx, agent_shutdown);
@@ -74,31 +87,27 @@ impl Harness {
             drop(volumes);
         });
 
-        // The capability view peers report through the state pipeline.
-        let aggregated = {
-            let mut state = reliaburger::reporting::aggregator::AggregatedState::default();
-            for name in &options.builder_nodes {
-                let node = reliaburger::meat::NodeId(name.clone());
-                state.reports.insert(
-                    node.clone(),
-                    reliaburger::reporting::types::StateReport {
-                        node_id: node,
-                        timestamp: std::time::SystemTime::UNIX_EPOCH,
-                        running_apps: vec![],
-                        cached_specs: vec![],
-                        rollouts: Vec::new(),
-                        resource_usage: Default::default(),
-                        event_log: vec![],
-                        has_buildah: true,
-                        job_reservations: Default::default(),
-                        capacity_refusals: Vec::new(),
-                    },
-                );
-            }
-            state
-        };
+        // No state reports, as on every node but the leader: nothing here
+        // may depend on which node takes a build (#3442).
+        let aggregated = reliaburger::reporting::aggregator::AggregatedState::default();
         // A dropped sender is fine: `borrow()` keeps serving the last value.
         let (_aggregated_tx, aggregated_rx) = watch::channel(aggregated);
+
+        let known = api::KnownMembers::default();
+        known
+            .refresh(
+                roster(
+                    options.membership.as_deref().unwrap_or_default(),
+                    &options.down,
+                ),
+                &Default::default(),
+                std::time::Instant::now(),
+            )
+            .await;
+        let capabilities = node_capabilities(
+            options.node_name.as_deref().unwrap_or_default(),
+            &options.architecture,
+        );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -136,13 +145,18 @@ impl Harness {
             "http",
             256 * 1024 * 1024,
             options.require_signatures,
-            reliaburger::bun::capabilities::StaticCapabilities::default(),
+            capabilities,
             reliaburger::bun::readiness::ReadinessTracker::new(),
             None,
             None,
             None,
             None,
-        );
+        )
+        .layer(axum::Extension(known));
+        let app = match options.binder {
+            Some(binder) => app.layer(axum::Extension(binder)),
+            None => app,
+        };
         let server_shutdown = shutdown.clone();
         let server_task = tokio::spawn(async move {
             axum::serve(listener, app)
@@ -163,6 +177,34 @@ impl Harness {
             _tasks: TestTasks::new(shutdown, vec![agent_task, server_task]),
         }
     }
+}
+
+/// What a node named `name` with this `architecture` knows about itself.
+fn node_capabilities(
+    name: &str,
+    architecture: &str,
+) -> reliaburger::bun::capabilities::StaticCapabilities {
+    reliaburger::bun::capabilities::StaticCapabilities {
+        node_id: name.to_string(),
+        architecture: architecture.to_string(),
+        ..Default::default()
+    }
+}
+
+/// Gossip's roster: `live` members alive, `down` ones dead.
+fn roster(live: &[NodeMembershipInfo], down: &[NodeMembershipInfo]) -> Vec<api::RosterMember> {
+    use reliaburger::mustard::state::NodeState;
+    let member = |info: &NodeMembershipInfo, state| api::RosterMember {
+        info: info.clone(),
+        gossip_address: info.address,
+        state,
+        incarnation: 1,
+        labels: reliaburger::meat::NodeLabels::Heard(Default::default()),
+    };
+    live.iter()
+        .map(|info| member(info, NodeState::Alive))
+        .chain(down.iter().map(|info| member(info, NodeState::Dead)))
+        .collect()
 }
 
 /// Raft timings for councils these tests only need as a stable leader.
@@ -385,11 +427,27 @@ async fn upload_trivial_context(registry_port: u16) -> String {
     digest
 }
 
+/// The `/v1/capabilities` of a node that says `architecture`, and whether it
+/// has Buildah.
+fn capabilities_route(name: &str, architecture: &str, buildah: bool) -> axum::Router {
+    use reliaburger::bun::capabilities::{ClusterCapabilities, WiredSubsystems};
+    let statics = node_capabilities(name, architecture);
+    let answer = move || async move {
+        let mut report = ClusterCapabilities::derive(&statics, &WiredSubsystems::default());
+        report.buildah = Some(buildah);
+        axum::Json(report)
+    };
+    axum::Router::new().route("/v1/capabilities", axum::routing::get(answer))
+}
+
 /// A mock builder node: accepts `/v1/build/run` (or refuses it) and
 /// serves a canned status for the remote build id.
-async fn start_mock_builder(refuse_runs: bool) -> (std::net::SocketAddr, CancellationToken) {
+async fn start_mock_builder(
+    name: &str,
+    refuse_runs: bool,
+) -> (std::net::SocketAddr, CancellationToken) {
     use axum::routing::{get, post};
-    let app = axum::Router::new()
+    let app = capabilities_route(name, "x86_64", true)
         .route(
             "/v1/build/run",
             post(move || async move {
@@ -711,8 +769,8 @@ async fn builder_failure_retries_on_another_builder() {
     let (registry_port, _catalog, registry_shutdown, _dir) = start_registry().await;
     let digest = upload_trivial_context(registry_port).await;
 
-    let (bad_addr, bad_shutdown) = start_mock_builder(true).await;
-    let (good_addr, good_shutdown) = start_mock_builder(false).await;
+    let (bad_addr, bad_shutdown) = start_mock_builder("bad-builder", true).await;
+    let (good_addr, good_shutdown) = start_mock_builder("good-builder", false).await;
 
     let harness = Harness::start(HarnessOptions {
         node_name: Some("entry".to_string()),
@@ -730,7 +788,6 @@ async fn builder_failure_retries_on_another_builder() {
                 jobs: None,
             },
         ]),
-        builder_nodes: vec!["bad-builder".to_string(), "good-builder".to_string()],
         registry_port,
         ..Default::default()
     })
@@ -763,6 +820,353 @@ async fn builder_failure_retries_on_another_builder() {
     registry_shutdown.cancel();
     bad_shutdown.cancel();
     good_shutdown.cancel();
+}
+
+// --- Which architectures a build targets (#3376) ---
+
+/// The `platform` list each build a [`mock_peer`] was handed named.
+type BuiltPlatforms = Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+
+/// A peer that reports `architecture`, and whether it has Buildah, and
+/// records what each build it is handed targets.
+async fn mock_peer(
+    name: &str,
+    architecture: &str,
+    buildah: bool,
+    built: &BuiltPlatforms,
+) -> (NodeMembershipInfo, CancellationToken) {
+    let built = Arc::clone(built);
+    let app = capabilities_route(name, architecture, buildah).route(
+        "/v1/build/run",
+        axum::routing::post(move |body: axum::Json<serde_json::Value>| async move {
+            built.lock().unwrap().push(body["spec"]["platform"].clone());
+            (
+                axum::http::StatusCode::ACCEPTED,
+                axum::Json(serde_json::json!({ "build_id": 7 })),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let shutdown = CancellationToken::new();
+    let serve_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { serve_shutdown.cancelled().await })
+            .await
+            .ok();
+    });
+    (member(name, address), shutdown)
+}
+
+fn member(name: &str, address: std::net::SocketAddr) -> NodeMembershipInfo {
+    NodeMembershipInfo {
+        node_id: reliaburger::meat::NodeId(name.to_string()),
+        address,
+        api_advertised: true,
+        jobs: None,
+    }
+}
+
+/// An address every connection to is refused. Port 1 is below every
+/// ephemeral range, so no parallel test can be handed it, as it could a port
+/// bound and dropped (#3394).
+fn refused_address() -> std::net::SocketAddr {
+    std::net::SocketAddr::from(([127, 0, 0, 1], 1))
+}
+
+/// Submit a build to a cluster of one node per architecture in
+/// `architectures`, plus the `silent` members (alive to gossip, but not
+/// answering) and the `down` ones. The first node takes the request and has
+/// no Buildah; the second builds. Returns the submit's answer and the
+/// `platform` list the builder was handed.
+async fn submit_to_cluster_of(
+    architectures: &[&str],
+    silent: &[&str],
+    down: &[&str],
+    platform: Option<&[&str]>,
+) -> (serde_json::Value, serde_json::Value) {
+    assert!(
+        !buildah_present(),
+        "this delegation test requires a host without Buildah"
+    );
+    let (registry_port, _catalog, registry_shutdown, _dir) = start_registry().await;
+    let digest = upload_trivial_context(registry_port).await;
+    let built = BuiltPlatforms::default();
+    let (own, peers) = architectures.split_first().unwrap();
+    let mut membership = Vec::new();
+    let mut shutdowns = vec![registry_shutdown];
+    for (index, architecture) in peers.iter().enumerate() {
+        let name = format!("node-{}", index + 2);
+        let (peer, shutdown) = mock_peer(&name, architecture, index == 0, &built).await;
+        membership.push(peer);
+        shutdowns.push(shutdown);
+    }
+    let refused = refused_address();
+    membership.extend(silent.iter().map(|name| member(name, refused)));
+    let harness = Harness::start(HarnessOptions {
+        node_name: Some("node-1".to_string()),
+        architecture: own.to_string(),
+        membership: Some(membership),
+        down: down.iter().map(|name| member(name, refused)).collect(),
+        registry_port,
+        ..Default::default()
+    })
+    .await;
+
+    let mut spec = serde_json::json!({ "context": ".", "destination": "pickle://hello:v1" });
+    if let Some(platform) = platform {
+        spec["platform"] = serde_json::json!(platform);
+    }
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/build", harness.base_url))
+        .json(&serde_json::json!({ "name": "hello", "context_digest": digest, "spec": spec }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 202, "submit should accept");
+    let answer = response.json().await.unwrap();
+    for shutdown in shutdowns {
+        shutdown.cancel();
+    }
+    let built = built.lock().unwrap().clone();
+    assert_eq!(built.len(), 1, "one builder takes the build");
+    (answer, built[0].clone())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cluster_of_one_architecture_builds_for_it_alone() {
+    for (architecture, platform) in [("aarch64", "linux/arm64"), ("x86_64", "linux/amd64")] {
+        let nodes = [architecture; 3];
+        let (answer, built) = submit_to_cluster_of(&nodes, &[], &[], None).await;
+        assert_eq!(built, serde_json::json!([platform]));
+        assert_eq!(answer["platforms"], serde_json::json!([platform]));
+        assert_eq!(answer["platforms_from"], "cluster");
+        assert_eq!(answer["platforms_reason"], "all 3 nodes");
+        assert_eq!(answer["build_id"], 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mixed_cluster_builds_for_both_architectures() {
+    let (answer, built) =
+        submit_to_cluster_of(&["aarch64", "x86_64", "aarch64"], &[], &[], None).await;
+    assert_eq!(built, serde_json::json!(["linux/amd64", "linux/arm64"]));
+    assert_eq!(answer["platforms_from"], "cluster");
+    assert_eq!(answer["platforms_reason"], "1 amd64 node and 2 arm64 nodes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_config_that_names_platforms_keeps_them() {
+    let (answer, built) =
+        submit_to_cluster_of(&["aarch64", "aarch64"], &[], &[], Some(&["linux/amd64"])).await;
+    assert_eq!(built, serde_json::json!(["linux/amd64"]));
+    assert_eq!(answer["platforms"], serde_json::json!(["linux/amd64"]));
+    assert_eq!(answer["platforms_from"], "config");
+    assert_eq!(answer["platforms_reason"], "named in the config");
+}
+
+/// A node that joined but doesn't answer could be either architecture, so
+/// the build covers both and says which node made it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_has_not_said_its_architecture_makes_the_build_cover_both() {
+    let (answer, built) =
+        submit_to_cluster_of(&["aarch64", "aarch64"], &["node-3"], &[], None).await;
+    assert_eq!(built, serde_json::json!(["linux/amd64", "linux/arm64"]));
+    assert_eq!(answer["platforms_from"], "fallback");
+    let reason = answer["platforms_reason"].as_str().unwrap();
+    assert!(reason.contains("node-3"), "{reason}");
+}
+
+/// Gossip drops a dead node from the live list, but it may come back and be
+/// given the image, so it isn't left out in silence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_is_down_makes_the_build_cover_both() {
+    let (answer, built) =
+        submit_to_cluster_of(&["aarch64", "aarch64"], &[], &["node-3"], None).await;
+    assert_eq!(built, serde_json::json!(["linux/amd64", "linux/arm64"]));
+    assert_eq!(answer["platforms_from"], "fallback");
+    let reason = answer["platforms_reason"].as_str().unwrap();
+    assert!(reason.contains("node-3 is down"), "{reason}");
+}
+
+// --- Which node builds (#3442) ---
+
+/// Submit a build to `node-1`, which has no Buildah, in a cluster with
+/// `peers` and the `down` node. Returns the status and the answer.
+async fn submit_without_local_buildah(
+    peers: &[NodeMembershipInfo],
+    down: &[NodeMembershipInfo],
+) -> (u16, serde_json::Value) {
+    assert!(
+        !buildah_present(),
+        "this delegation test requires a host without Buildah"
+    );
+    let (registry_port, _catalog, registry_shutdown, _dir) = start_registry().await;
+    let digest = upload_trivial_context(registry_port).await;
+    let harness = Harness::start(HarnessOptions {
+        node_name: Some("node-1".to_string()),
+        architecture: "aarch64".to_string(),
+        membership: Some(peers.to_vec()),
+        down: down.to_vec(),
+        registry_port,
+        ..Default::default()
+    })
+    .await;
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/build", harness.base_url))
+        .json(&serde_json::json!({
+            "name": "hello",
+            "context_digest": digest,
+            "spec": { "context": ".", "destination": "pickle://hello:v1" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    registry_shutdown.cancel();
+    (status, response.json().await.unwrap())
+}
+
+/// Nodes send their state reports to the leader alone, so a follower has
+/// none to read: it asks the other nodes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_without_buildah_hands_the_build_to_a_peer_that_has_it() {
+    let built = BuiltPlatforms::default();
+    let (plain, _plain) = mock_peer("node-2", "aarch64", false, &built).await;
+    let (builder, _builder) = mock_peer("node-3", "aarch64", true, &built).await;
+    let (status, answer) = submit_without_local_buildah(&[plain, builder], &[]).await;
+    assert_eq!(status, 202, "{answer}");
+    assert_eq!(answer["platforms_reason"], "all 3 nodes");
+    assert_eq!(built.lock().unwrap().len(), 1, "node-3 takes the build");
+}
+
+/// Every node answered and none can build: the message says so, and blames
+/// nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cluster_where_every_node_lacks_buildah_says_so() {
+    let built = BuiltPlatforms::default();
+    let (plain, _plain) = mock_peer("node-2", "aarch64", false, &built).await;
+    let (status, answer) = submit_without_local_buildah(&[plain], &[]).await;
+    assert_eq!(status, 503);
+    let error = answer["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("no builder available: no node in this cluster has Buildah on its PATH."),
+        "{error}"
+    );
+    assert!(!error.contains("node-2"), "{error}");
+}
+
+/// A node that didn't answer, or is down, may be the one with Buildah.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_did_not_answer_is_named_when_no_other_can_build() {
+    let built = BuiltPlatforms::default();
+    let (plain, _plain) = mock_peer("node-2", "aarch64", false, &built).await;
+    let silent = member("node-3", refused_address());
+    let down = member("node-4", refused_address());
+    let (status, answer) = submit_without_local_buildah(&[plain, silent], &[down]).await;
+    assert_eq!(status, 503);
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.starts_with("no builder available: "), "{error}");
+    assert!(error.contains("node-3 and node-4 didn't answer"), "{error}");
+    assert!(!error.contains("node-2"), "{error}");
+    assert!(error.contains("docker push <node>:5050/"), "{error}");
+}
+
+/// Send a build to `endpoint` on a lone node whose Buildah is `script`,
+/// waited on for `deadline`. Returns the status, the answer and the node,
+/// which the caller keeps while a build runs.
+#[cfg(unix)]
+async fn submit_to_a_node_whose_builder_is(
+    endpoint: &str,
+    script: &str,
+    deadline: Duration,
+) -> (u16, serde_json::Value, Harness) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let program = directory.path().join("buildah");
+    std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut settings = isolated_build_settings(&directory.path().join("storage"));
+    settings.probe = reliaburger::bun::build_runner::BuildahProbe { program, deadline };
+
+    let (registry_port, _catalog, registry_shutdown, _dir) = start_registry().await;
+    let digest = upload_trivial_context(registry_port).await;
+    let harness = Harness::start(HarnessOptions {
+        node_name: Some("node-1".to_string()),
+        architecture: "aarch64".to_string(),
+        registry_port,
+        build_settings: Some(settings),
+        ..Default::default()
+    })
+    .await;
+    let response = reqwest::Client::new()
+        .post(format!("{}{endpoint}", harness.base_url))
+        .bearer_auth(TEST_SERVICE_TOKEN)
+        .json(&serde_json::json!({
+            "name": "hello",
+            "context_digest": digest,
+            "spec": { "context": ".", "destination": "pickle://hello:v1" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let answer: serde_json::Value = response.json().await.unwrap();
+    if let Some(build_id) = answer["build_id"].as_u64() {
+        // Let the build end before its registry and its storage go.
+        let url = format!("{}/v1/build/{build_id}", harness.base_url);
+        for _ in 0..600 {
+            let state: serde_json::Value = reqwest::get(&url).await.unwrap().json().await.unwrap();
+            if state["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    registry_shutdown.cancel();
+    (status, answer, harness)
+}
+
+/// A busy node with a cold disk takes seconds to start its first Buildah.
+/// The node that was asked for a build waits for it: two merge-queue runs
+/// gave it 3 s, and were told that no node had Buildah.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_builder_that_answers_after_four_seconds_still_gets_the_build() {
+    let (status, answer, _node) = submit_to_a_node_whose_builder_is(
+        "/v1/build",
+        "sleep 4",
+        reliaburger::bun::build_runner::BUILD_REQUEST_PROBE_TIMEOUT,
+    )
+    .await;
+    assert_eq!(status, 202, "{answer}");
+}
+
+/// Not answering in time isn't the same as not being there, and the error
+/// mustn't send anyone off to install what they already have.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_builder_that_never_answers_is_not_called_missing() {
+    let never = "exec sleep 30";
+    let (status, answer, _node) =
+        submit_to_a_node_whose_builder_is("/v1/build", never, Duration::from_secs(1)).await;
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(
+        answer["error"],
+        "no builder available: Buildah on this node didn't answer within 1 s, and no other \
+         node that answered has it. Try again"
+    );
+
+    // The node a build was handed to says the same of itself.
+    let (status, answer, _node) =
+        submit_to_a_node_whose_builder_is("/v1/build/run", never, Duration::from_secs(1)).await;
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(
+        answer["error"],
+        "buildah on this node didn't answer within 1 s"
+    );
 }
 
 /// JOB4: with a council, build records live in the Raft state machine.
@@ -984,7 +1388,8 @@ async fn buildah_build_lands_in_the_catalog() {
         .json(&serde_json::json!({
             "name": "hello",
             "context_digest": digest,
-            "spec": { "context": ".", "destination": "pickle://hello:v1" },
+            // A path only the client has: the node builds what was uploaded.
+            "spec": { "context": "/only/on/the/client", "destination": "pickle://hello:v1" },
         }))
         .send()
         .await
@@ -1015,9 +1420,10 @@ async fn buildah_build_lands_in_the_catalog() {
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 
-    // The spec names no platform, so the build targets the default two. The
-    // tag must name an index over both, and each platform manifest must be
-    // catalogued by digest, so a node of either architecture can pull it.
+    // The spec names no platform and this node doesn't say its architecture,
+    // so the build covers both. The tag must name an index over them, and
+    // each platform manifest must be catalogued by digest, so a node of
+    // either architecture can pull it.
     let catalog = catalog.read().await;
     let index = catalog
         .get_manifest_by_tag("hello", "v1")
@@ -1156,13 +1562,353 @@ async fn buildah_build_signs_and_the_signature_verifies_on_deploy() {
 }
 
 /// The OCI name of this host's architecture, as a platform in an index names it.
-#[cfg(target_os = "linux")]
 fn host_oci_architecture() -> &'static str {
     match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
         other => panic!("no OCI platform for host architecture {other}"),
     }
+}
+
+/// Submit `spec` as the build `hello`, wait for it and return the submit's
+/// answer with how long the build took.
+async fn build_and_time(
+    harness: &Harness,
+    context_digest: &str,
+    spec: serde_json::Value,
+) -> (serde_json::Value, Duration) {
+    let started = std::time::Instant::now();
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/build", harness.base_url))
+        .json(&serde_json::json!({
+            "name": "hello", "context_digest": context_digest, "spec": spec,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 202, "submit should accept");
+    let accepted: serde_json::Value = response.json().await.unwrap();
+    loop {
+        let url = format!("{}/v1/build/{}", harness.base_url, accepted["build_id"]);
+        let status: serde_json::Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+        match status["status"].as_str() {
+            Some("completed") => return (accepted, started.elapsed()),
+            Some("failed") => panic!("build failed: {status}"),
+            _ => {}
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(600),
+            "build did not finish: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// #3376: a real build on a cluster of one architecture lands as one signed
+/// image, not an index. The same tag is built for both architectures first,
+/// as every build was before, so this also shows that the change of shape
+/// leaves nothing of the old manifest list in Buildah's storage. It prints
+/// how long each took.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Buildah and RELIABURGER_BUILDAH_TESTS=1; run with make test-linux"]
+async fn a_buildah_build_for_one_architecture_lands_as_one_signed_image() {
+    assert!(
+        std::env::var("RELIABURGER_BUILDAH_TESTS").is_ok(),
+        "set RELIABURGER_BUILDAH_TESTS=1 after installing Buildah"
+    );
+    let council = single_node_leader_with_security().await;
+    let (registry_port, catalog, registry_shutdown, _dir) =
+        start_registry_with_council(Some(Arc::clone(&council))).await;
+    let digest = upload_trivial_context(registry_port).await;
+    let root_ca_der = council
+        .security_state()
+        .await
+        .active_ca(reliaburger::sesame::types::CaRole::Root)
+        .map(|ca| ca.certificate_der.clone())
+        .expect("root CA present");
+    let storage = tempfile::tempdir().unwrap();
+    let settings = isolated_build_settings(storage.path());
+    let harness = Harness::start(HarnessOptions {
+        council: Some(Arc::clone(&council)),
+        // The council's only seat: this is a cluster of one node.
+        node_name: Some("node-1".to_string()),
+        architecture: std::env::consts::ARCH.to_string(),
+        registry_port,
+        pickle_catalog: Some(catalog),
+        require_signatures: true,
+        build_settings: Some(settings.clone()),
+        ..Default::default()
+    })
+    .await;
+
+    let spec = serde_json::json!({ "context": ".", "destination": "pickle://hello:v1" });
+    let mut both = spec.clone();
+    both["platform"] = serde_json::json!(["linux/amd64", "linux/arm64"]);
+    // Once untimed, so the first timed build doesn't pay to set up storage.
+    build_and_time(&harness, &digest, both.clone()).await;
+    let (_, before) = build_and_time(&harness, &digest, both).await;
+    let index = council.manifest_catalog().await;
+    assert!(index.get_manifest_by_tag("hello", "v1").unwrap().is_index());
+
+    let (accepted, after) = build_and_time(&harness, &digest, spec).await;
+    let own = format!("linux/{}", host_oci_architecture());
+    println!("BUILD TIME before, linux/amd64 + linux/arm64: {before:.2?}");
+    println!("BUILD TIME after, {own} alone: {after:.2?}");
+    assert_eq!(accepted["platforms"], serde_json::json!([own]));
+    assert_eq!(accepted["platforms_reason"], "the only node");
+
+    let authoritative = council.manifest_catalog().await;
+    let image = authoritative.get_manifest_by_tag("hello", "v1").unwrap();
+    assert!(!image.is_index(), "one platform is one image");
+    reliaburger::pickle::signing::verify_signature(
+        image.signature.as_ref().expect("the image is signed"),
+        &image.digest,
+        &reliaburger::config::node::TrustPolicySection {
+            require_signatures: true,
+            keys: vec![],
+            ..Default::default()
+        },
+        std::slice::from_ref(&root_ca_der),
+        None,
+    )
+    .expect("the build signature must verify on deploy");
+    assert_eq!(buildah_output(&settings, &["containers", "-q"]).trim(), "");
+    assert_eq!(buildah_output(&settings, &["images", "-q"]).trim(), "");
+
+    registry_shutdown.cancel();
+}
+
+/// #3377: `relish apply --build` with a real Buildah. The manifest names one
+/// tag throughout; each run builds it, pushes it and binds the app to the
+/// digest that was pushed, so a changed page is a new spec. A Dockerfile
+/// that fails applies nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Buildah and RELIABURGER_BUILDAH_TESTS=1; run with make test-linux"]
+async fn apply_build_rolls_a_changed_image_out_under_the_same_tag() {
+    use reliaburger::meat::AppId;
+    use reliaburger::relish::OutputFormat::Json;
+    use reliaburger::relish::apply_build::{ApplyData, Stage, build_and_apply};
+    use reliaburger::relish::{client::BunClient, manifest::ManifestSource};
+
+    assert!(
+        std::env::var("RELIABURGER_BUILDAH_TESTS").is_ok(),
+        "set RELIABURGER_BUILDAH_TESTS=1 after installing Buildah"
+    );
+    let council = single_node_leader_with_security().await;
+    let (registry_port, catalog, registry_shutdown, _dir) =
+        start_registry_with_council(Some(Arc::clone(&council))).await;
+    let storage = tempfile::tempdir().unwrap();
+    let harness = Harness::start(HarnessOptions {
+        council: Some(Arc::clone(&council)),
+        node_name: Some("node-1".to_string()),
+        architecture: std::env::consts::ARCH.to_string(),
+        registry_port,
+        pickle_catalog: Some(catalog),
+        build_settings: Some(isolated_build_settings(storage.path())),
+        binder: Some(reliaburger::pickle::binding::ImageBinder::with_upstream(
+            // Never asked: the catalogue holds the tag.
+            Arc::new(reliaburger::pickle::upstream::OciUpstream::new(
+                Default::default(),
+            )),
+        )),
+        ..Default::default()
+    })
+    .await;
+    let client = BunClient::new_with_token(&harness.base_url, None).with_service_endpoints(
+        reliaburger::bun::capabilities::ServiceEndpoints {
+            registry: Some(format!("http://127.0.0.1:{registry_port}")),
+            ..Default::default()
+        },
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let context = directory.path().join("web");
+    std::fs::create_dir(&context).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(context.join(name), text).unwrap();
+    write("Dockerfile", "FROM scratch\nCOPY page /page\n");
+    let manifest = directory.path().join("app.toml");
+    std::fs::write(
+        &manifest,
+        "[build.web]\ncontext = \"web\"\ndestination = \"pickle://web:dev\"\n\
+         [app.web]\nimage = \"web:dev\"\n",
+    )
+    .unwrap();
+    let source = ManifestSource::File(manifest);
+    let web = AppId::new("web", "default");
+
+    let mut specs = Vec::new();
+    for page in ["one", "two"] {
+        write("page", page);
+        let data = build_and_apply(&source, Json, None, &client).await.unwrap();
+        let ApplyData::Applied(data) = data else {
+            panic!("nothing was asked to wait: {data:?}");
+        };
+        assert_eq!(data.stages.reached, Stage::Apply);
+        assert_eq!(data.stages.image_count, 1);
+        let pushed = council.manifest_catalog().await;
+        let pushed = pushed.get_manifest_by_tag("web", "dev").unwrap();
+        let spec = council.desired_state().await.apps[&web].clone();
+        assert_eq!(
+            spec.image,
+            Some(format!("web:dev@{}", pushed.digest.as_str())),
+            "the app runs what this build pushed"
+        );
+        specs.push(spec);
+    }
+    assert_ne!(specs[0], specs[1], "a changed page is a new spec");
+
+    write("Dockerfile", "FROM scratch\nCOPY missing /page\n");
+    let stopped = build_and_apply(&source, Json, None, &client)
+        .await
+        .unwrap_err();
+    let stages = stopped.stages.expect("the build started");
+    assert_eq!(stages.reached, Stage::Build);
+    let output = stages.first_failure.unwrap().output.unwrap();
+    assert!(
+        output.lines().iter().any(|line| line.contains("missing")),
+        "{output:?}"
+    );
+    let after = council.desired_state().await.apps[&web].clone();
+    assert_eq!(after, specs[1], "a failed build leaves the app alone");
+
+    registry_shutdown.cancel();
+}
+
+/// #3377: `relish apply --build --wait` from an edit to a ready app, with a
+/// real Buildah and runc on a standalone node. Built again with nothing
+/// changed, the image has a new digest all the same (its config records when
+/// it was built), so the app rolls out again: the answer says so, and it
+/// ends ready.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires root, runc, Buildah, static /usr/bin/busybox, RELIABURGER_BUILDAH_TESTS=1 and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+async fn an_unchanged_page_built_again_still_ends_ready() {
+    use reliaburger::grill::ImageStore;
+    use reliaburger::grill::runc::RuncGrill;
+    use reliaburger::relish::OutputFormat::Json;
+    use reliaburger::relish::apply_build::{ApplyData, Stage, Wait, build_and_apply};
+    use reliaburger::relish::{client::BunClient, manifest::ManifestSource};
+
+    assert!(
+        std::env::var("RELIABURGER_BUILDAH_TESTS").is_ok()
+            && std::env::var("RELIABURGER_RUNC_TESTS").is_ok(),
+        "set RELIABURGER_BUILDAH_TESTS=1 and RELIABURGER_RUNC_TESTS=1 on a host with Buildah and runc"
+    );
+    assert!(nix::unistd::geteuid().is_root(), "runc needs root");
+
+    let (registry_port, catalog, registry_shutdown, registry_dir) = start_registry().await;
+    let root = runc_residue::RuncRoot::new();
+    let images = ImageStore::new(root.path().join("images"));
+    images.set_cluster_source(Arc::new(reliaburger::pickle::p2p::ClusterSource {
+        state: registry_state(registry_dir.path(), Arc::clone(&catalog), None),
+        members: None,
+        registry_port,
+        peer_scheme: "http".to_string(),
+        concurrency: 4,
+        client: reliaburger::cluster::ClusterHttp::plaintext_with_client(reqwest::Client::new()),
+        upstream: None,
+        pull_through: false,
+        cache_recheck_secs: 0,
+        fill_locks: Default::default(),
+    }));
+    let runtime = RuncGrill::new(
+        root.path().join("bundles"),
+        images,
+        false,
+        root.path().join("state"),
+        env!("CARGO_BIN_EXE_bun").into(),
+    )
+    .unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let harness = Harness::start_on(
+        runtime,
+        HarnessOptions {
+            node_name: Some("node-1".to_string()),
+            architecture: std::env::consts::ARCH.to_string(),
+            registry_port,
+            pickle_catalog: Some(catalog),
+            build_settings: Some(isolated_build_settings(storage.path())),
+            binder: Some(reliaburger::pickle::binding::ImageBinder::with_upstream(
+                // Never asked: the catalogue holds the tag.
+                Arc::new(reliaburger::pickle::upstream::OciUpstream::new(
+                    Default::default(),
+                )),
+            )),
+            ..Default::default()
+        },
+    )
+    .await;
+    let client = BunClient::new_with_token(&harness.base_url, None).with_service_endpoints(
+        reliaburger::bun::capabilities::ServiceEndpoints {
+            registry: Some(format!("http://127.0.0.1:{registry_port}")),
+            ..Default::default()
+        },
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let context = directory.path().join("web");
+    std::fs::create_dir(&context).unwrap();
+    std::fs::copy("/usr/bin/busybox", context.join("busybox")).unwrap();
+    std::fs::write(context.join("Dockerfile"), "FROM scratch\nCOPY busybox /\n").unwrap();
+    let manifest = directory.path().join("app.toml");
+    // PID 1 has no default handler for SIGTERM, so a bare `sleep` would sit
+    // out the rollout's whole grace period.
+    std::fs::write(
+        &manifest,
+        "[build.rbtest-rebuilt]\ncontext = \"web\"\ndestination = \"pickle://rebuilt:dev\"\n\
+         [app.rbtest-rebuilt]\nimage = \"rebuilt:dev\"\n\
+         command = [\"/busybox\", \"sh\", \"-c\", \
+         \"trap 'exit 0' TERM; /busybox sleep 600 & wait\"]\n",
+    )
+    .unwrap();
+    let source = ManifestSource::File(manifest);
+    let wait = Wait {
+        timeout: Some(Duration::from_secs(120)),
+        poll: Duration::from_millis(500),
+    };
+    for rolls_out in [0, 1] {
+        let data = build_and_apply(&source, Json, Some(wait), &client)
+            .await
+            .unwrap();
+        let ApplyData::Waited(data) = data else {
+            panic!("it was asked to wait: {data:?}");
+        };
+        assert!(data.ready, "{data:?}");
+        let stages = data.stages.unwrap();
+        assert_eq!(stages.reached, Stage::Wait);
+        assert_eq!(stages.first_failure, None);
+        assert_eq!(stages.rolling_out_count, rolls_out, "{stages:?}");
+    }
+
+    // A step that says why it failed on stdout, as compilers do.
+    std::fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /\n\
+         RUN [\"/busybox\", \"sh\", \"-c\", \"echo page.ts: type error; echo on stderr >&2; exit 1\"]\n",
+    )
+    .unwrap();
+    let stopped = build_and_apply(&source, Json, Some(wait), &client)
+        .await
+        .unwrap_err();
+    let output = stopped
+        .stages
+        .unwrap()
+        .first_failure
+        .unwrap()
+        .output
+        .unwrap();
+    let at = |text: &str| output.lines().iter().rposition(|line| line.contains(text));
+    // Buildah relays a step's two streams apart, so their order isn't exact;
+    // its own verdict comes last.
+    let verdict = at("exit status 1").unwrap_or_else(|| panic!("{output:?}"));
+    for printed in ["page.ts: type error", "on stderr"] {
+        // Not the `STEP` line, which quotes the command.
+        let shown = output.lines().iter().position(|line| line == printed);
+        assert!(shown.is_some_and(|line| line < verdict), "{output:?}");
+    }
+
+    client.stop("rbtest-rebuilt", "default").await.unwrap();
+    registry_shutdown.cancel();
 }
 
 /// Mixed architectures (#248): a real two-platform build lands in Pickle as an
@@ -1235,7 +1981,11 @@ async fn a_two_platform_build_runs_the_nodes_own_platform_under_runc() {
         .json(&serde_json::json!({
             "name": "mixed",
             "context_digest": context_digest,
-            "spec": { "context": ".", "destination": "pickle://mixed:v1" },
+            "spec": {
+                "context": ".",
+                "destination": "pickle://mixed:v1",
+                "platform": ["linux/amd64", "linux/arm64"],
+            },
         }))
         .send()
         .await

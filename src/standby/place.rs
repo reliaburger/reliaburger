@@ -27,8 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use crate::config::app::AppSpec;
-use crate::meat::NodeId;
 use crate::meat::types::AppId;
+use crate::meat::{LabelMatch, NodeId, NodeLabels};
 
 use super::types::{StandbyChange, StandbyCut, StandbyPhase, StandbyRecord, bounded};
 
@@ -44,8 +44,8 @@ pub const LOST_AFTER: Duration = Duration::from_secs(120);
 pub struct Candidate {
     /// The node.
     pub node: NodeId,
-    /// Its labels.
-    pub labels: BTreeMap<String, String>,
+    /// Its labels, or that this leader hasn't heard them yet.
+    pub labels: NodeLabels,
     /// Gossip sees it alive and the leader has a fresh, ready report.
     pub ready: bool,
     /// What its capability report says about its volumes taking consistent
@@ -105,16 +105,16 @@ fn required_labels(spec: &AppSpec) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
+/// Whether the candidate is known to carry the labels, as a new standby
+/// needs.
 fn matches_labels(candidate: &Candidate, required: &BTreeMap<String, String>) -> bool {
-    required
-        .iter()
-        .all(|(key, value)| candidate.labels.get(key) == Some(value))
+    candidate.labels.compare(required) == LabelMatch::Matches
 }
 
 /// Why `node` can't go on holding the app's standby, or `None` when it can:
 /// it isn't down or retired, and what the leader has heard from it doesn't
 /// rule it out. A node it hasn't heard from lately, or whose capability
-/// report it hasn't had yet, keeps it.
+/// report or labels it hasn't had yet, keeps it.
 fn cannot_keep(node: &NodeId, spec: &AppSpec, cluster: &ClusterView) -> Option<String> {
     if cluster.retired.contains(node) {
         return Some(format!("{node} was retired"));
@@ -131,7 +131,7 @@ fn cannot_keep(node: &NodeId, spec: &AppSpec, cluster: &ClusterView) -> Option<S
             "{node} no longer has its volumes directory on Btrfs"
         ));
     }
-    if !matches_labels(candidate, &required_labels(spec)) {
+    if candidate.labels.compare(&required_labels(spec)) == LabelMatch::Differs {
         return Some(format!(
             "{node} no longer carries the app's required labels"
         ));
@@ -194,11 +194,13 @@ pub fn choose(spec: &AppSpec, home: &NodeId, cluster: &ClusterView) -> Result<No
         cluster
             .candidates
             .get(home)
-            .and_then(|candidate| candidate.labels.get(key))
+            .and_then(|candidate| candidate.labels.heard()?.get(key))
             .map(|value| (key, value))
     });
     let same_domain = |candidate: &Candidate| {
-        home_domain.is_some_and(|(key, value)| candidate.labels.get(key) == Some(value))
+        home_domain.is_some_and(|(key, value)| {
+            candidate.labels.heard().and_then(|labels| labels.get(key)) == Some(value)
+        })
     };
     open.into_iter()
         .min_by_key(|candidate| {
@@ -267,20 +269,17 @@ pub fn next(app: AppView<'_>, cluster: &ClusterView, now_unix_ms: u64) -> Option
     // An app that isn't placed (stopped, or waiting for room) keeps its
     // standby as it is: the copy is worth more than ever.
     let (home, ordinal, epoch) = app.home?;
-    if app
-        .record
-        .is_some_and(|record| record.held_back(home, epoch))
-    {
-        // The replica was started afresh on another node, with a new
-        // volume (its home was written off), maybe on the standby itself,
-        // or its volume was made again in place on its home:
-        // a node holds the last whole copy of the old one, which nothing
-        // else does. Re-seeding from the new volume, assigning another
-        // standby or losing it would all end with that copy pruned, so the
-        // record stays as it is until the operator drops `[standby]` or a
-        // failover (at a new epoch) uses it. `relish inspect` and `wtf`
-        // say so. Checked first: every other rule below assumes the
-        // replica's volume is the one the record copies.
+    if app.record.is_some_and(StandbyRecord::held_back) {
+        // The replica was started afresh on another node, with a new volume
+        // (its home was written off), maybe on the standby itself, or its
+        // volume was made again in place on its home: a node holds the last
+        // whole copy of the old one, which nothing else does. Re-seeding from
+        // the new volume, assigning another standby or losing it would all end
+        // with that copy pruned, so the record stays as it is until the
+        // operator drops `[standby]`, through every move of the app (#3453),
+        // or, for a volume made again in place, fails it over by hand. `relish
+        // inspect` and `wtf` say so. Checked first: every other rule below
+        // assumes the replica's volume is the one the record copies.
         return None;
     }
     let fits = |node: &NodeId| {
@@ -446,7 +445,7 @@ mod tests {
     fn candidate(name: &str) -> Candidate {
         Candidate {
             node: node(name),
-            labels: BTreeMap::new(),
+            labels: BTreeMap::new().into(),
             ready: true,
             snapshots: Some(true),
             cordoned: false,
@@ -489,6 +488,10 @@ mod tests {
         now: u64,
     ) -> Option<StandbyChange> {
         let home = node(home);
+        // A later epoch is a move's, which the council has a record of.
+        if epoch == 0 {
+            standbys.note_placement(&db(), &home, epoch, &Default::default());
+        }
         let change = next(
             AppView {
                 app: &db(),
@@ -521,24 +524,26 @@ mod tests {
     use proptest::prelude::*;
 
     /// One node of a random cluster: (ready, snapshots, cordoned, retired,
-    /// down, labelled).
-    fn arbitrary_node() -> impl Strategy<Value = (bool, Option<bool>, bool, bool, bool, bool)> {
+    /// down, labelled, or `None` with its labels unheard).
+    fn arbitrary_node()
+    -> impl Strategy<Value = (bool, Option<bool>, bool, bool, bool, Option<bool>)> {
         (
             any::<bool>(),
             proptest::option::of(any::<bool>()),
             any::<bool>(),
             any::<bool>(),
             any::<bool>(),
-            any::<bool>(),
+            proptest::option::of(any::<bool>()),
         )
     }
 
     proptest! {
         /// Whatever the cluster and however many rounds it changes under
         /// the record, a standby the leader assigns is never on the app's
-        /// home, and is on a labelled Btrfs node that isn't retired or
-        /// down; a newly chosen one is also ready and not cordoned. Once
-        /// settled, another round changes nothing.
+        /// home, and is on a Btrfs node that isn't retired, down or known to
+        /// lack the label; a newly chosen one is also ready, known to have
+        /// the label and not cordoned. Once settled, another round changes
+        /// nothing.
         #[test]
         fn an_assigned_standby_always_meets_the_rules(
             rounds in proptest::collection::vec(
@@ -554,10 +559,13 @@ mod tests {
                     nodes.iter().enumerate()
                 {
                     let name = node(&format!("n{index}"));
-                    let mut labels = BTreeMap::new();
-                    if *labelled {
-                        labels.insert("disk".to_string(), "ssd".to_string());
-                    }
+                    let labels = match labelled {
+                        None => NodeLabels::Unheard,
+                        Some(false) => BTreeMap::new().into(),
+                        Some(true) => {
+                            BTreeMap::from([("disk".to_string(), "ssd".to_string())]).into()
+                        }
+                    };
                     view.candidates.insert(name.clone(), Candidate {
                         node: name.clone(),
                         labels,
@@ -582,12 +590,14 @@ mod tests {
                     prop_assert_ne!(chosen, &node(&home));
                     prop_assert!(candidate.snapshots != Some(false));
                     prop_assert!(!view.retired.contains(chosen) && !view.down.contains(chosen));
-                    prop_assert_eq!(candidate.labels.get("disk").map(String::as_str), Some("ssd"));
+                    let fit = candidate.labels.compare(&required_labels(&spec));
+                    prop_assert!(fit != LabelMatch::Differs);
                     // A new node must be ready, open and say it's on
                     // Btrfs; a standby that stays where it is (re-seeded
                     // from a new home) need only still hold.
                     if before.as_ref() != Some(chosen) {
                         prop_assert!(candidate.ready && !candidate.cordoned);
+                        prop_assert_eq!(fit, LabelMatch::Matches);
                         prop_assert_eq!(candidate.snapshots, Some(true));
                     }
                 }
@@ -674,11 +684,8 @@ mod tests {
         let reason = choose(&spec, &node("a"), &view).unwrap_err();
         assert!(reason.contains("required labels"), "{reason}");
         for name in ["b", "c"] {
-            view.candidates
-                .get_mut(&node(name))
-                .unwrap()
-                .labels
-                .insert("disk".into(), "ssd".into());
+            view.candidates.get_mut(&node(name)).unwrap().labels =
+                BTreeMap::from([("disk".into(), "ssd".into())]).into();
         }
         view.candidates.get_mut(&node("b")).unwrap().snapshots = Some(false);
         assert_eq!(choose(&spec, &node("a"), &view), Ok(node("c")));
@@ -749,7 +756,7 @@ mod tests {
         let labelled = || {
             let mut view = three();
             for candidate in view.candidates.values_mut() {
-                candidate.labels.insert("disk".into(), "ssd".into());
+                candidate.labels = BTreeMap::from([("disk".into(), "ssd".into())]).into();
             }
             view
         };
@@ -764,7 +771,7 @@ mod tests {
                 view.candidates.get_mut(&node("b")).unwrap().snapshots = Some(false);
             }),
             ("labels", |view: &mut ClusterView| {
-                view.candidates.get_mut(&node("b")).unwrap().labels.clear();
+                view.candidates.get_mut(&node("b")).unwrap().labels = BTreeMap::new().into();
             }),
         ] {
             let mut standbys = Standbys::default();
@@ -947,10 +954,18 @@ mod tests {
         let mut standbys = Standbys::default();
         settle(&spec, "a", &three(), &mut standbys, 1).unwrap();
         record_cut(&mut standbys, "a", 0);
-        let before = standbys.get(&db()).unwrap().clone();
+        let mut before = standbys.get(&db()).unwrap().clone();
+        before.new_volume_on = Some(node("c"));
         let mut view = three();
         view.retired.insert(node("a"));
         assert_eq!(settle(&spec, "c", &view, &mut standbys, 2), None);
+        assert_eq!(standbys.get(&db()), Some(&before));
+        // #3453: at a later epoch, which every move hands it, with the
+        // copy's node down, and back on its old home.
+        assert_eq!(settle_at(&spec, "c", 1, &view, &mut standbys, 3), None);
+        view.down.insert(node("b"));
+        assert_eq!(settle_at(&spec, "d", 2, &view, &mut standbys, 4), None);
+        assert_eq!(settle_at(&spec, "a", 3, &three(), &mut standbys, 5), None);
         assert_eq!(standbys.get(&db()), Some(&before));
     }
 
@@ -963,7 +978,8 @@ mod tests {
         let mut standbys = Standbys::default();
         settle(&spec, "a", &three(), &mut standbys, 1).unwrap();
         record_cut(&mut standbys, "a", 0);
-        let before = standbys.get(&db()).unwrap().clone();
+        let mut before = standbys.get(&db()).unwrap().clone();
+        before.new_volume_on = Some(node("b"));
         let mut view = three();
         view.retired.insert(node("a"));
         assert_eq!(settle(&spec, "b", &view, &mut standbys, 2), None);
@@ -1006,7 +1022,8 @@ mod tests {
         b_down.down.insert(node("b"));
         settle(&spec, "a", &b_down, &mut standbys, 2).unwrap();
         assert_eq!(standby_of(&standbys), Some(node("c")));
-        let reseeding = standbys.get(&db()).unwrap().clone();
+        let mut reseeding = standbys.get(&db()).unwrap().clone();
+        reseeding.new_volume_on = Some(node("c"));
         assert_eq!(settle(&spec, "c", &b_down, &mut standbys, 3), None);
         assert_eq!(standbys.get(&db()), Some(&reseeding));
         assert_eq!(settle(&spec, "d", &b_down, &mut standbys, 3), None);
@@ -1020,7 +1037,8 @@ mod tests {
         alone.down.insert(node("b"));
         settle(&spec, "a", &alone, &mut standbys, 2).unwrap();
         assert_eq!(standbys.get(&db()).unwrap().phase, StandbyPhase::Lost);
-        let lost = standbys.get(&db()).unwrap().clone();
+        let mut lost = standbys.get(&db()).unwrap().clone();
+        lost.new_volume_on = Some(node("c"));
         let mut fresh = cluster([candidate("c")]);
         fresh.down.insert(node("b"));
         assert_eq!(settle(&spec, "c", &fresh, &mut standbys, 3), None);

@@ -44,7 +44,7 @@ pub const MAX_SOURCE_BYTES: usize = 1024;
 pub const MAX_ARCHIVES: usize = 32;
 
 /// Check a restore's source before it goes into the council, which any
-/// token may read (`GET /v1/moves`): a `file://`, `s3://` or `gs://` URL
+/// unscoped token may read (`GET /v1/moves`): a `file://`, `s3://` or `gs://` URL
 /// with no user, password, query or fragment, so no credential or
 /// presigned URL is ever stored, and bounded lengths and count. The target
 /// checks the same before it opens anything.

@@ -962,7 +962,10 @@ healthy. Nobody reads the name it looked up. So the receiver, the jobs soak's le
 `scripts/release/no_lookup_http.py`, which the other scripts and tests use, bind as
 `socketserver.TCPServer` does and name the server after its address. A unit test makes
 `getfqdn` raise while each server starts, so a server that still asks fails on every
-host, not only on a slow one.
+host, not only on a slow one. A second test scans the scripts for a standard-library
+server started directly. Its first version left out `image/lab/`, and the hardware lab's
+file server there, which runs on the Mac and serves the next OS version to the Wyses, kept
+the lookup until the scan took that directory in too.
 
 Something has to fail on purpose, too. A job, `soak-observe-fail`, runs `false` every 15
 minutes, and every failed run in its history must reach a receiver as `job_run_failed`
@@ -1390,6 +1393,17 @@ gave the tiny busybox apps request ranges like `4Mi-16Mi`: the request is what a
 counts, the top of the range is the limit. Blue-green keeps both replicas on node 3,
 because a cluster rolls one node at a time and two nodes would serve two versions for a
 whole rollout. The budget just has room for its green now.
+
+That test counts what apps ask for, not what they use, and the two drifted apart as we
+added features. 0.4.2's soaks went down to between 151 and 226 MiB of available memory on
+one node, where we aim for 384. The snapshots said why: free memory followed the number
+of containers, at about 20 MiB each, and the worst node had 40. No node ran out. We cut
+the process executors again for 0.4.3, from eight to five, and kept the nodes at 2 GiB,
+because that's the size a user gets. We also found that the record had been too kind. It
+gave each node's lowest memory outside fault windows, but a fault is exactly when apps
+pile up on the nodes that are left, so now it gives both numbers. And the tests for that
+line had never run: two classes in one Python file had the same name, and the second
+silently replaced the first.
 
 The same run had a Bash bug of the kind this chapter warned about. Bash's dynamic scoping
 lets a hook append to the harness's `settings` array. It also lets a hook hide one. The
@@ -15252,7 +15266,7 @@ remote shell, the terminal has to be the shell's *controlling terminal*, and
 only the leader of a session can take one. So the child owner starts the gate
 with `setsid` in its `pre_exec` instead of a new process group, and the gate
 takes the terminal with the `TIOCSCTTY` ioctl before it `exec`s the command.
-On runc, the command is `runc exec --tty`. runc sees a terminal on its own
+On runc, the command is `runc exec` with a terminal. runc sees a terminal on its own
 stdio, makes a second one inside the container, and copies between the two.
 That's why `tty` inside a container prints `/dev/pts/0` and not "not a tty":
 the container has a terminal of its own. It needs somewhere to make one,
@@ -15264,6 +15278,29 @@ would at your desk. Bun sets the size of its terminal (`TIOCSWINSZ`), the
 kernel sends `SIGWINCH` to whatever runs in the foreground there, and runc
 passes the new size on.
 
+The first size was the catch
+([#3334](https://github.com/reliaburger/reliaburger/issues/3334)). runc
+makes the container's terminal at 0 by 0 and copies the size of Bun's onto
+it only once the command has started, so a command that asks for its size
+straight away (`stty size`, a TUI drawing its first screen) sometimes got 0
+rows and 0 columns: 1 session in 50 on an idle machine, more under load.
+`runc exec --tty` has no flag for a size, but an OCI process spec has a
+`consoleSize`, and runc sets it on the terminal before the command runs. So
+for a terminal session Bun doesn't pass `--tty`: it reads the container's
+`config.json`, takes its `process` (environment, user, working directory,
+capabilities: what `runc exec` itself would have copied), puts in the
+command, `terminal: true`, `TERM=xterm` and the client's size, and passes the
+result with `runc exec --process`. The spec holds the app's decrypted
+environment, as `config.json` does, so it's an owner-only file in the
+bundle, and it lives as long as the session: `ExecSession`'s guard owns an
+`ExecProcessFile` whose `Drop` deletes it, wrapped in `DropOffRuntime` so the
+unlink runs on the blocking pool, and a Bun that dies mid-session leaves one
+that the next Bun sweeps when it adopts the container, or the container's
+retirement does. Rust drops a struct's fields in the
+order they're declared, so the guard's cancellation (which kills the
+command) runs before the file goes. ProcessGrill never had the problem: Bun
+opens the terminal at the asked size before the owner starts the command.
+
 When the session ends, Bun closes its socket and the owner kills the
 command's process group, as for a one-shot exec. runc needed one more thing.
 The command `runc exec` starts inside the container leads a session of its
@@ -15272,6 +15309,102 @@ A cancelled exec helper now walks the processes under its gate in procfs and
 kills every group it finds there, which takes the container's command down
 with it. The same walk runs when a one-shot exec times out, which could leave
 its command behind in the container in the same way.
+
+Handing the request over has one more trap, which one-shot exec had already
+fallen into. An owner serves one client at a time, so it gives each a 100 ms
+read timeout and hangs up on one whose request hasn't arrived by then. On a
+loaded host, a Bun thread can be descheduled between `connect` and `sendmsg`
+for longer than that. The owner hangs up, and Bun's `sendmsg` fails with
+"Broken pipe". Or the request lands just as the owner closes, and Bun's read
+of the "started" line fails with "Connection reset by peer". One-shot exec
+learned to send its request again after a drop like that
+([f082cd062](https://github.com/reliaburger/reliaburger/commit/f082cd062)).
+Attach didn't, and starting several sessions into one container side by side
+sometimes failed one of them with exactly those two errors
+([#3401](https://github.com/reliaburger/reliaburger/issues/3401)).
+
+Asking again is only safe if the owner never read the request. A command
+that may be running must not start a second time. So each attempt reports
+which of two kinds of failure it was:
+
+```rust
+enum AttachStart {
+    /// The owner hung up before it read the request, so no command
+    /// started and asking again is safe.
+    Unread(io::Error),
+    /// Anything else. The command may be running, so this is the answer.
+    Failed(io::Error),
+}
+```
+
+Both variants carry the same error. The tag is what matters: it says
+whether asking again is safe, and a `match` can't forget to ask. The retry
+loop reads like the rule it enforces:
+
+```rust
+match start_attach(&path, &request_line, request, deadline).await {
+    Err(AttachStart::Unread(_)) if attempt < OWNER_REQUEST_ATTEMPTS => {
+        attempt += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Err(AttachStart::Unread(error) | AttachStart::Failed(error)) => return Err(error),
+    Ok(started) => break started,
+}
+```
+
+The `if` after the first pattern is a *match guard*: the arm only matches
+when the guard holds too, so the tenth unread drop falls through to the next
+arm. That arm's `|` joins two patterns that both bind `error`, which Rust
+allows because the binding has the same type on both sides.
+
+A failed `connect` or `sendmsg` is `Unread`: the request never got in. At the
+read, only a reset is. Linux resets a Unix socket's peer only when it was
+closed with data still unread in its queue, so a reset proves the owner never
+read the request. An end of file proves nothing: an owner that read the
+request, started the command and then died looks the same. So an end of file
+is never retried. A duplicate run is worse than a failed attach. That
+leaves macOS without the retry at the read, because there a socket closed
+with unread data reads as an end of file too. Each attempt opens a fresh
+terminal or fresh pipes, since the failed attempt's descriptors died in the
+owner's queue, and all attempts share one 10 s deadline
+(`OWNER_ATTACH_TIMEOUT`), so asking again never stretches the wait.
+
+The deadline needed more care than that, as review of the first version
+showed. That version put a `tokio::time::timeout` around the blocking send,
+and a timeout there doesn't stop anything. `spawn_blocking` runs its closure
+on a thread of Tokio's blocking pool, and dropping the future that waits for
+it only stops the waiting. The thread carries on. So a send that was slow,
+or queued behind a busy pool, could hand the owner the request after Bun had
+told the caller the attach failed and dropped its ends of the stdio. A
+command without a terminal would then run with nobody watching it. Now
+nothing abandons the send. It bounds itself: it refuses to connect after its
+latest start, each write waits at most 250 ms, and no write starts after the
+last one that can finish in time. The loop starts an attempt only while one
+send still fits before the deadline (`ATTACH_SEND_RESERVE`), and the pause
+between attempts never runs past that point. If the deadline passes while
+Bun waits for the "started" line, Bun drops the socket, and the owner kills
+the command as it would for any session that ends.
+
+One gap was left, on the owner's side, and a second review found it. A
+request sent in good time can still wait in the socket's queue while the owner
+is stalled: a slow disk, or a paused VM. Bun gives up and closes its end, but
+the kernel keeps what was already sent. When the owner wakes, it reads a
+complete request and starts a command for a caller that has gone, who by then
+may have run it again. So before it starts any exec, the owner looks at the
+socket once more (`caller_waits`): a `recv` with `MSG_PEEK`, which reads
+without taking anything, and `MSG_DONTWAIT`, which answers at once. "Nothing
+yet" means the caller is still waiting. An end of file means it has left, and
+the owner starts nothing. A caller that leaves just after that look has its
+command cancelled on the owner's next turn, so this narrows the gap to that
+instant, and doesn't close it. The test freezes a real owner with `SIGSTOP`,
+queues a request, closes the client and wakes the owner. It can only fail on
+Linux, because macOS already refuses such a socket before the owner reads it.
+
+Three tests pin down Bun's side. One gives an attach less than a send's
+reserve and checks that the owner never hears from it. The second makes a send
+whose latest start has passed, as a queued one would, and checks that it never
+connects. The third, on Linux, plays an owner that hangs up on every request
+until just before the deadline, then checks that no request arrived after it.
 
 ### Bun's side: bytes in, events out
 
@@ -15402,6 +15535,19 @@ Ctrl-C interrupts the remote `sleep`, not `relish`. On Linux, `make
 test-linux` does the same in a runc container: `tty` succeeds, a resize
 reaches the container, stdin goes through, and closing a session stops a
 command that's still writing, with and without a terminal.
+
+`attach_request_is_sent_again_when_the_owner_drops_it_unread` plays an owner
+that hangs up on its first three requests once each has arrived, unread, and
+checks that the session still starts and ends with exit 0. Before the fix it
+failed with the reset. On macOS that fake owner's hang-up reads as an end of
+file, so the test runs on Linux only.
+`attach_gives_up_on_an_owner_that_drops_every_request` checks that the
+asking stops well inside the deadline. The runc test
+`parallel_runc_sessions_into_one_container_are_independent` starts eight
+sessions at once, with and without a terminal, for 25 rounds while six
+threads spin. It never caught the original failure: about 10,000 sessions
+in a VM passed on the unfixed code. It stays as a guard that parallel
+sessions keep their own output and exit codes.
 
 Two of those tests lied to us before they told the truth. The first version
 of the Ctrl-C check typed `echo still-here` and waited for `still-here`. It
@@ -15944,6 +16090,37 @@ and the last build to finish takes the base with it. A build starting at
 that moment can find its base removed between making it and making its own
 directory beneath it, so `ScopedDir::new` makes the path again when that
 happens.
+
+Two leaks got past the guard altogether, because they never touched its
+directory. The first was the guard itself. An agent's tool that times out
+ends `make` with `SIGTERM`, and Python's default for that signal is to die
+on the spot, with no `finally` and no clean-up, so the run's whole
+directory stayed in `/tmp`. Now `SIGTERM` and `SIGHUP` raise an exception,
+as Ctrl-C's `SIGINT` already did, and the guard stops the suite and every
+process below it before it removes the directory as usual. Stopping only
+the command it started wasn't enough: nextest's test processes are that
+command's children, and orphaned, they kept writing into the directory
+being removed.
+Nothing can catch `SIGKILL`, so each guard also holds an advisory lock
+([`flock`](https://man7.org/linux/man-pages/man2/flock.2.html)) on a file
+beside its directory for as long as it runs. The kernel drops the lock when
+the process dies, however it dies, so the next guard can tell a dead one's
+directory from a live one's: if it can take the lock, nobody holds it. The
+suite inherits the locked file descriptor, and a lock taken with `flock`
+belongs to the open file, not to one process, so it stays held while any
+process from the run still has the file open. A guard killed on its own,
+its suite still running, doesn't have its directory deleted from under the
+live tests. It
+removes only directories that carry such a lock file, never another tool's.
+
+The second was the product's: the process owners' control sockets. A
+socket's path has to fit in about a hundred bytes, so each owner listens in
+`/tmp/rbp-<uid>-<nonce>`, not under the node's data directory or `$TMPDIR`.
+The owner removed that directory when it retired, but not when it stopped
+on an error, such as a record it couldn't write, and the Studio's `/tmp`
+held 1,683 of them. The fix is RAII again: once the owner has bound its
+socket it holds a small `BoundSocket` value, and its `Drop` removes the
+socket and its directory, on every way out of the function, `?` included.
 
 ### Break the assertion's promise deliberately
 

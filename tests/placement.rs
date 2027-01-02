@@ -327,6 +327,7 @@ async fn start_node_with(
             raft_metrics_rx: None,
             council: Some(Arc::clone(&wired.council)),
             snapshot_rx: mpsc::channel(1).1,
+            report_wake: Default::default(),
             wrapping_ikm: None,
             partition_blocklists: wired.partition_blocklists.clone(),
             crl_handle: Default::default(),
@@ -1685,6 +1686,7 @@ async fn export_archive_of(
         7,
         Some(&uploader),
         std::time::SystemTime::UNIX_EPOCH,
+        &reliaburger::bun::snapshot_scope::SettledScope::Everything,
         &CancellationToken::new(),
     )
     .await;
@@ -1703,15 +1705,22 @@ async fn export_archive_of(
 /// a tombstone. #3350: the store also holds a newer archive of a tombstone
 /// (as an older build's schedule uploaded after a failover), and the
 /// restore, with no `--archive`, picks the archive of the volume the app
-/// declares, through `relish`'s own path.
+/// declares, through `relish`'s own path. #3367: a second restore, with
+/// a newer archive the old home took after it had handed the app on in
+/// the store, takes the new home's, even asked through the node that has no
+/// council seat.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
 async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
     let shutdown = CancellationToken::new();
     let cluster_ports = lease_cluster_ports();
     let base = cluster_ports.base;
-    let n1 = start_node("r1", base, vec![], &shutdown).await;
-    let n2 = start_node("r2", base + 4, vec![local(base)], &shutdown).await;
+    let setup = || NodeSetup {
+        council_size_cap: Some(1),
+        ..NodeSetup::default()
+    };
+    let n1 = start_node_with("r1", base, vec![], &shutdown, None, setup()).await;
+    let n2 = start_node_with("r2", base + 4, vec![local(base)], &shutdown, None, setup()).await;
     let nodes = [&n1, &n2];
     let ready = wait_until(Duration::from_secs(30), || {
         nodes.iter().any(|n| *n.thinks_leader.borrow())
@@ -1857,6 +1866,66 @@ async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
         std::fs::read(volume_on(target, "db").join("rows")).unwrap(),
         b"from the archive\n"
     );
+
+    // #3367: the old home, cut off, kept snapshotting after the restore
+    // handed the app on, and uploaded an archive once its link was back:
+    // newer than the new home's, and stale. A restore with no `--archive`
+    // takes the new home's.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    export_archive_of(
+        store.path(),
+        &home,
+        &seal,
+        "/data",
+        now + 600,
+        &[("rows", b"the old home's stale copy\n")],
+    )
+    .await;
+    let current = export_archive_of(
+        store.path(),
+        target,
+        &seal,
+        "/data",
+        now + 60,
+        &[("rows", b"the new home's\n")],
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(15), n1.client.stop("db", "default"))
+        .await
+        .expect("stop did not hang")
+        .expect("stop succeeded");
+    let mut stopped = false;
+    for _ in 0..120 {
+        if nodes_with_live(&nodes, "db").await.is_empty() {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(stopped, "db never stopped again");
+    let back = reliaburger::relish::commands::RestoreFromStore {
+        to: Some(home.as_str()),
+        ..request
+    };
+    // Asked through the node with no council seat, which knows of no move
+    // itself (#3367 review).
+    let seatless = nodes
+        .iter()
+        .find(|node| !*node.thinks_leader.borrow())
+        .expect("one of the two has no seat");
+    let record = reliaburger::relish::commands::restore_from_store(&seatless.client, &back)
+        .await
+        .expect("second restore accepted");
+    let restored: Vec<_> = record
+        .restore
+        .iter()
+        .flat_map(|source| &source.archives)
+        .map(|archive| archive.manifest.as_str())
+        .collect();
+    assert_eq!(restored, [current.as_str()], "{record:?}");
 
     shutdown.cancel();
     for n in nodes {
@@ -2705,6 +2774,9 @@ async fn a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off() {
     let started = tokio::time::Instant::now();
     let deadline = Duration::from_millis(reliaburger::moves::plan::PREPARE_DEADLINE_MS);
     let mut last_renewal = None::<tokio::time::Instant>;
+    // Each change of the noted end is one Raft entry (#3335).
+    let mut noted = None;
+    let mut notes = 0u64;
     let record = loop {
         // Every ten seconds, as Bun renews.
         if last_renewal.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
@@ -2713,6 +2785,14 @@ async fn a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off() {
         }
         reliaburger::bun::moves::leader_round(&restore.council, &alive, &mut watch).await;
         let record = restore.record().await;
+        let until = record
+            .restore
+            .as_ref()
+            .and_then(|restore| restore.writer_lease_until_unix_ms);
+        if until != noted {
+            notes += 1;
+            noted = until;
+        }
         assert!(
             !record.phase.activated(),
             "activated while the home renews: {record:?}"
@@ -2726,6 +2806,13 @@ async fn a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off() {
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
+    // About one note a lease, not one a renewal (about 60).
+    let leases = reliaburger::moves::plan::PREPARE_DEADLINE_MS
+        / reliaburger::moves::writer_lease::SILENCE_BEFORE_FAILOVER.as_millis() as u64;
+    assert!(
+        notes <= leases + 2,
+        "the wait was noted {notes} times, for {leases} leases"
+    );
     let reason = record.reason.unwrap_or_default();
     assert!(reason.contains("isn't powered off"), "{reason}");
     assert!(reason.contains("a's writer lease"), "{reason}");
@@ -4986,6 +5073,28 @@ async fn every_reader_calls_an_app_pinned_to_a_partitioned_node_unknown() {
     }
 }
 
+/// Whether the leader of `nodes` hears a report that `reporter` sent after
+/// `since`, in time. Gossip and Raft coming back don't say that it reports.
+async fn leader_hears_from(nodes: &[&Node], reporter: &str, since: tokio::time::Instant) -> bool {
+    let stale_after = Duration::from_secs(NodeSetup::default().stale_report_timeout_secs);
+    let reporter = reliaburger::meat::NodeId::new(reporter);
+    // These nodes report every second. The rest is the sender's reconnect
+    // backoff and a busy host.
+    wait_until(Duration::from_secs(15), || {
+        nodes
+            .iter()
+            .filter(|node| *node.thinks_leader.borrow())
+            .any(|leader| {
+                let reports = leader._wired.aggregated_rx.borrow();
+                reports
+                    .receive_deadlines
+                    .get(&reporter)
+                    .is_some_and(|deadline| *deadline > since + stale_after)
+            })
+    })
+    .await
+}
+
 /// W11 (L15): a chaos partition populates the real gossip + Raft
 /// transport blocklists, so the isolated node stops answering SWIM
 /// probes and its peers mark it Dead. Healing clears the blocklists and
@@ -5168,6 +5277,14 @@ async fn partition_isolates_a_node_for_real() {
         "q3 never recovered to Alive after healing; saw {:?}",
         peer_state(&n1, "q3")
     );
+    // Only that reports still arrive. This fault cuts gossip and Raft, never
+    // the reporting link, so it can't tell whether a lost report is sent
+    // again: `authenticated_node_kill_fails_and_restores_a_real_cluster_member`
+    // and the report worker's own tests do.
+    assert!(
+        leader_hears_from(&nodes, "q3", tokio::time::Instant::now()).await,
+        "the leader heard no new report from q3 after the heal"
+    );
 
     shutdown.cancel();
     for n in nodes {
@@ -5305,6 +5422,13 @@ async fn authenticated_node_kill_fails_and_restores_a_real_cluster_member() {
     assert!(
         recovered,
         "{} did not rejoin after node fault reversal",
+        target.name
+    );
+    // The kill closed the reporting link too, unlike a partition, and the
+    // leader is the one the node reported to before.
+    assert!(
+        leader_hears_from(&nodes, &target.name, tokio::time::Instant::now()).await,
+        "the leader heard no new report from {} after the reversal",
         target.name
     );
 
@@ -9252,6 +9376,279 @@ async fn apply_wait_returns_once_the_apps_run_and_names_what_never_does() {
     }
 }
 
+/// Answer HTTP requests on `listener` until the test ends: 200 for `/`, 404
+/// for any other path, noting when the first 404 went out.
+async fn answer_only_the_root(
+    listener: tokio::net::TcpListener,
+    first_miss: std::sync::Arc<std::sync::OnceLock<tokio::time::Instant>>,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    while let Ok((mut socket, _)) = listener.accept().await {
+        let mut request = [0; 1024];
+        let Ok(read @ 1..) = socket.read(&mut request).await else {
+            continue;
+        };
+        let status = if request[..read].starts_with(b"GET / ") {
+            "200 OK"
+        } else {
+            first_miss.get_or_init(tokio::time::Instant::now);
+            "404 Not Found"
+        };
+        let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = socket.write_all(answer.as_bytes()).await;
+    }
+}
+
+/// #3375: a wrong health path is named, with the node and the answer, while
+/// `relish apply --wait` still waits: on a first deploy, and on a replacement while the old version serves. With `[deploy]
+/// max_failed_probes` the rollout ends long before its `health_timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn apply_wait_names_a_wrong_health_path_while_it_waits() {
+    use reliaburger::relish::apply_wait;
+    use reliaburger::relish::failing_checks::FailingCheck;
+
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("h1", base, vec![], &shutdown).await;
+    let n2 = start_node("h2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("h3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            nodes.iter().any(|n| *n.thinks_leader.borrow())
+        })
+        .await,
+        "no leader elected"
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await; // let reports land
+    let follower = nodes
+        .iter()
+        .find(|n| !*n.thinks_leader.borrow())
+        .expect("a follower");
+    let poll = Duration::from_millis(250);
+
+    // The test answers the probes, so the instances only have to run. The
+    // app has no `port`: a host app with one rolls stop-first.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let web = |path: &str, version: u32, deploy: &str| {
+        manifest(&format!(
+            r#"
+            [app.web]
+            script = "exec sleep 600"
+            env = {{ VERSION = "{version}" }}
+            [app.web.health]
+            port = {port}
+            path = "{path}"
+            interval = 1
+            [app.web.deploy]
+            health_timeout = "40s"
+            {deploy}
+        "#
+        ))
+    };
+    let first_miss = std::sync::Arc::new(std::sync::OnceLock::new());
+    tokio::spawn(answer_only_the_root(
+        listener,
+        std::sync::Arc::clone(&first_miss),
+    ));
+    // These nodes keep no log store, so the log lines are tested elsewhere
+    // (`a_failing_checks_log_lines_come_from_its_own_node_through_the_relay`).
+    let named = |check: &FailingCheck| {
+        assert_eq!(check.check, format!("http port {port} path /healthz"));
+        assert_eq!(check.reason, "404");
+    };
+
+    // A first deploy: timed out, still starting, and named. How soon it was
+    // named is measured beside the wait, on the same view of the cluster.
+    let (_first, source) = web("/healthz", 1, "");
+    let seen_at = async {
+        let targets = apply_wait::targets(
+            &reliaburger::config::Config::parse("[app.web]\nscript = \"true\"").unwrap(),
+        );
+        loop {
+            if let Ok(observation) = apply_wait::observe(&follower.client).await
+                && apply_wait::assess(&targets, &observation)[0].failing_count > 0
+            {
+                return tokio::time::Instant::now();
+            }
+            tokio::time::sleep(poll).await;
+        }
+    };
+    let (data, seen_at) = tokio::join!(
+        apply_and_wait_once_routed(&source, Duration::from_secs(20), poll, &follower.client),
+        async { tokio::time::timeout(Duration::from_secs(60), seen_at).await }
+    );
+    let named_after = seen_at.expect("never named") - *first_miss.get().unwrap();
+    eprintln!("named {named_after:?} after the first failed probe");
+    // Two seconds is the goal; the rest is for a loaded test machine.
+    assert!(named_after < Duration::from_secs(6), "{named_after:?}");
+    assert!(!data.ready && !data.gave_up, "{data:#?}");
+    assert_eq!(data.apps[0].failing_count, 1, "{data:#?}");
+    let check = &data.apps[0].failing[0];
+    assert!(check.current, "{data:#?}");
+    named(check);
+    assert!(!data.apps[0].phase.contains("failed"), "{data:#?}");
+
+    // The right path: ready, and nothing is failing any more.
+    let (_second, source) = web("/", 2, "");
+    let data =
+        apply_and_wait_once_routed(&source, Duration::from_secs(90), poll, &follower.client).await;
+    assert!(data.ready, "{data:#?}");
+    assert_eq!(data.apps[0].failing, []);
+    let serving = running_instances(&nodes, "web").await;
+    assert_eq!(serving.len(), 1);
+
+    // A replacement with the wrong path again: it's named, and the rollout
+    // fails after five probes in a row, not at 40 s. The old one serves on.
+    let (_third, source) = web("/healthz", 3, "max_failed_probes = 5");
+    let started = tokio::time::Instant::now();
+    let data =
+        apply_and_wait_once_routed(&source, Duration::from_secs(90), poll, &follower.client).await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(35), "took {took:?}: {data:#?}");
+    assert!(!data.ready && data.gave_up, "{data:#?}");
+    let check = data.apps[0].failing.first().expect("the last check seen");
+    assert!(!check.current, "{data:#?}");
+    named(check);
+    assert_eq!(check.max_failed_probes, Some(5));
+    let reason = data.apps[0].reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("5 times in a row"), "{reason}");
+    assert_eq!(running_instances(&nodes, "web").await, serving);
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
+/// #3444: a process that exits before it's ready isn't a slow starter. A new
+/// version that exits rolls back in seconds, not after the implicit TCP
+/// check's five minutes, and an app's first version restarts with the usual
+/// backoff. `relish apply --wait`, `relish apps` and `relish wtf` each say
+/// that it exited and with which code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn an_app_that_exits_while_starting_says_so_everywhere() {
+    use reliaburger::relish::{apps_cmd, wtf};
+
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let n1 = start_node("x1", cluster_ports.base, vec![], &shutdown).await;
+    let nodes = [&n1];
+    assert!(
+        wait_until(Duration::from_secs(30), || *n1.thinks_leader.borrow()).await,
+        "no leader elected"
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await; // let reports land
+    let poll = Duration::from_millis(250);
+    // Ports nothing listens on, held so nothing else takes them.
+    let held: Vec<tokio::net::TcpSocket> = (0..2)
+        .map(|_| {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            socket
+        })
+        .collect();
+    let port = |index: usize| held[index].local_addr().unwrap().port();
+    let report = async || {
+        let inputs = wtf::collect(&n1.client, None).await.unwrap();
+        wtf::diagnose(&inputs)
+    };
+
+    // A version that runs, then one that exits three seconds in. It declares
+    // a port and no `[health]`, so its deploy would wait five minutes for it.
+    let (_first, source) = manifest("[app.web]\nscript = \"exec sleep 600\"\n");
+    let data = apply_and_wait_once_routed(&source, Duration::from_secs(60), poll, &n1.client).await;
+    assert!(data.ready, "{data:#?}");
+    let (_second, source) = manifest(&format!(
+        "[app.web]\nscript = \"sleep 3; exit 7\"\nport = {}\n",
+        port(0)
+    ));
+    let started = tokio::time::Instant::now();
+    let data = apply_and_wait_once_routed(&source, Duration::from_secs(90), poll, &n1.client).await;
+    let took = started.elapsed();
+    eprintln!("rolled back in {took:?}");
+    assert!(data.gave_up && took < Duration::from_secs(45), "{data:#?}");
+    let app = &data.apps[0];
+    let reason = app.reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.contains("exited with code 7") && reason.contains("rolled back"),
+        "{reason}"
+    );
+    for check in &app.failing {
+        assert_eq!(check.reason, "exited with code 7", "{data:#?}");
+    }
+    let found = report().await;
+    let failed = found
+        .warnings
+        .iter()
+        .find(|finding| finding.id == "rollout-failed")
+        .unwrap_or_else(|| panic!("no rollout-failed finding: {found:#?}"));
+    assert!(
+        failed.details[0].contains("exited with code 7"),
+        "{failed:#?}"
+    );
+    assert_eq!(
+        running_instances(&nodes, "web").await.len(),
+        1,
+        "the version that served is back"
+    );
+
+    // An app's first version that exits has nothing to go back to.
+    let (_third, source) = manifest(&format!(
+        "[app.first]\nscript = \"sleep 1; exit 7\"\nport = {}\n",
+        port(1)
+    ));
+    let data = apply_and_wait_once_routed(&source, Duration::from_secs(20), poll, &n1.client).await;
+    assert!(!data.ready && !data.gave_up, "{data:#?}");
+    let app = &data.apps[0];
+    assert!(app.phase.contains("exited with code 7"), "{data:#?}");
+    assert!(
+        app.reason
+            .as_deref()
+            .is_some_and(|why| why.contains("exited with code 7")),
+        "{data:#?}"
+    );
+    for check in &app.failing {
+        assert_eq!(check.reason, "exited with code 7", "{data:#?}");
+    }
+    let desired = n1.client.desired_apps().await.unwrap();
+    let instances = apps_cmd::collect_instances(&n1.client).await.unwrap();
+    let rows = apps_cmd::rollup(&desired, &instances);
+    let first = rows.iter().find(|row| row.app == "first").unwrap();
+    assert!(first.restarts >= 3, "{first:?}");
+    assert!(
+        first
+            .reason
+            .as_deref()
+            .is_some_and(|why| why.contains("exited with code 7")),
+        "{first:?}"
+    );
+    let found = report().await;
+    let crashing = found
+        .critical
+        .iter()
+        .find(|finding| finding.id == "crashloop")
+        .unwrap_or_else(|| panic!("no crashloop finding: {found:#?}"));
+    assert!(
+        crashing
+            .correlated_events
+            .iter()
+            .any(|event| event.message.contains("after it exited with code 7")),
+        "{crashing:#?}"
+    );
+
+    shutdown.cancel();
+    if let Some(council) = &n1.handle.council {
+        council.shutdown().await.ok();
+    }
+}
+
 /// #2570: when `relish apply --wait` says a service is ready, every node
 /// already routes its clients to every replica. Seen on a 0.3.3 quickstart:
 /// a Redis `queue` and a worker connecting to `queue:6379` failed with
@@ -9429,6 +9826,7 @@ async fn a_follower_answers_what_losing_each_node_would_do() {
     use reliaburger::cluster::resilience::{Goal, Serving, Verdict};
 
     let shutdown = CancellationToken::new();
+    let started = tokio::time::Instant::now();
     let cluster_ports = lease_cluster_ports();
     let base = cluster_ports.base;
     let n1 = start_node("r1", base, vec![], &shutdown).await;
@@ -9442,6 +9840,16 @@ async fn a_follower_answers_what_losing_each_node_would_do() {
         .await,
         "no leader elected"
     );
+
+    // The leader places an app as soon as it's applied, on the nodes it has
+    // heard from: before the others join, that's itself, three times over.
+    for node in nodes {
+        assert!(
+            leader_hears_from(&nodes, &node.name, started).await,
+            "the leader never heard from {}",
+            node.name
+        );
+    }
 
     let config = reliaburger::config::Config::parse(
         r#"

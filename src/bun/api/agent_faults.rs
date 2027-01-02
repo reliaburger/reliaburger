@@ -163,22 +163,47 @@ pub(super) async fn admit_agent_injection(
 }
 
 /// Admit an agent token's clear, or refuse it. Clearing gives capacity
-/// back, so it needs no lease or acknowledgement; but never a node fault.
+/// back, so it needs no lease or acknowledgement.
+///
+/// This says nothing about which fault: a clear by id names a number, and
+/// `?node=` only says which node to ask. The node that holds the fault
+/// refuses a node fault with [`refuse_agent_node_fault_clear`].
 // `Response` is large but it IS the HTTP reply to send on failure.
 #[allow(clippy::result_large_err)]
 pub(super) fn admit_agent_clear(
     state: &ApiState,
     context: &AuthContext,
     token: &ApiToken,
-    node_fault: bool,
 ) -> Result<AuthContext, Response> {
+    check_grant(state, context, token, false, true)?;
+    Ok(elevated(context))
+}
+
+/// Refuse an agent token the clear of fault `id` when this node holds it
+/// and it's a node fault (a node kill or drain, a council partition, node
+/// pressure): those are a person's to clear. The answer comes from the
+/// fault itself, so it's the same however the request was routed.
+/// An id this node doesn't hold is left to the agent, which answers that
+/// it doesn't exist.
+// `Response` is large but it IS the HTTP reply to send on failure.
+#[allow(clippy::result_large_err)]
+pub(super) async fn refuse_agent_node_fault_clear(
+    state: &ApiState,
+    id: u64,
+) -> Result<(), Response> {
+    let faults = ask_agent(&state.cmd_tx, |response| AgentCommand::ListFaults {
+        response,
+    })
+    .await?;
+    let node_fault = faults
+        .iter()
+        .any(|fault| fault.id == id && fault.kind.requires_admin_reversal());
     if node_fault {
         return Err(forbidden(
             "an agent token never clears a node fault: that's a person's",
         ));
     }
-    check_grant(state, context, token, false, true)?;
-    Ok(elevated(context))
+    Ok(())
 }
 
 /// How long an agent's fault runs: the asked-for duration, or five minutes

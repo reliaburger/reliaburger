@@ -59,7 +59,7 @@ async fn single_node_leader() -> Arc<CouncilNode> {
 
 /// The council's API, with no agent behind it: a plaintext cluster with
 /// no credentials at all.
-fn api_router(council: &Arc<CouncilNode>) -> axum::Router {
+pub(crate) fn api_router(council: &Arc<CouncilNode>) -> axum::Router {
     api_router_with_service_token(council, None)
 }
 
@@ -87,7 +87,7 @@ fn api_router_with_service_token(
     )
 }
 
-async fn apply(router: &axum::Router, manifest: &str) -> String {
+pub(crate) async fn apply(router: &axum::Router, manifest: &str) -> String {
     use tower::ServiceExt;
     let request = axum::http::Request::post("/v1/apply")
         .body(axum::body::Body::from(manifest.to_string()))
@@ -270,4 +270,16 @@ async fn cluster_with_a_service_token_refuses_an_unauthenticated_rollout_failure
     council.shutdown().await.ok();
     assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
     assert!(unmarked, "nothing is marked");
+}
+
+/// #3374: the leader's loop runs early for a new app spec. `relish apply`
+/// commits it inside fences, so this asks the API and not the council.
+#[tokio::test]
+async fn an_apply_through_the_api_announces_its_spec_to_the_leader() {
+    let council = single_node_leader().await;
+    let router = api_router(&council);
+    let updates = council.app_spec_updates();
+    let before = *updates.borrow();
+    apply(&router, WEB_V2).await;
+    assert!(*updates.borrow() > before);
 }

@@ -1,0 +1,59 @@
+Old bug put back: a second failover onto the same node never starts the app.
+
+Promise: 4, 7
+Issue: #3341
+Bug: A node an app fails over to again is told of the first failover too. It can't make that old copy live, leaves the app out of the pass, and records the new copy with no size, so every deploy refuses it.
+Expect: after failing over a -> b, b -> a and a -> b, the app stays down on b with "volume /data already exists with size none".
+Test: lib moves::view_tests::a_target_hears_only_the_latest_move_of_a_replica_placed_on_it_again
+Reason: assertion `left == right` failed\s+left: \[MoveId\(4\), MoveId\(6\)\]
+Test: lib cluster::move_guard::tests::a_failover_copy_takes_its_size_only_from_a_pass_that_carries_the_spec
+Reason: left: Some\(\[\("/data", None\)\]\)\s+right: None
+Soak: scripts/release/qualify-failover-recovery.sh
+
+diff --git a/src/cluster/move_guard.rs b/src/cluster/move_guard.rs
+index 01cb5a645..94f123d58 100644
+--- a/src/cluster/move_guard.rs
++++ b/src/cluster/move_guard.rs
+@@ -1380,21 +1380,21 @@ fn volume_sizes(
+     assignments: &NodeAssignments,
+     order: &MoveOrder,
+ ) -> Option<Vec<(String, Option<u64>)>> {
+-    let spec = &assignments
++    let spec = assignments
+         .apps
+         .iter()
+         .find(|app| {
+             app.name == order.replica.app.name && app.namespace == order.replica.app.namespace
+-        })?
+-        .spec;
++        })
++        .map(|app| &app.spec);
+     Some(
+         order
+             .volumes
+             .iter()
+             .map(|volume| {
+                 let size = spec
+-                    .volumes
+-                    .iter()
++                    .into_iter()
++                    .flat_map(|spec| &spec.volumes)
+                     .find(|declared| {
+                         crate::bun::volume_retirement::mount_path_name(&declared.path) == *volume
+                     })
+diff --git a/src/moves/mod.rs b/src/moves/mod.rs
+index 3f496d072..c0031c559 100644
+--- a/src/moves/mod.rs
++++ b/src/moves/mod.rs
+@@ -140,10 +140,9 @@ pub fn node_view(
+         // gone, so asking for its switch would hold the replica out.
+         // The replica's latest move, a cancelled one not counted: a target
+         // owes the switch only for that one (#3341).
+-        let latest = latest_taken(&state.moves, &record.replica) == Some(record.id);
++        let _latest = latest_taken(&state.moves, &record.replica) == Some(record.id);
+         let switch_owed = record.carries_volumes
+             && record.phase.past_activation()
+-            && latest
+             && (placed_here || home_here);
+         let staging_to_clear = record.carries_volumes && record.phase == MovePhase::Cancelled;
+         if &record.target == node && (live || switch_owed || staging_to_clear) {

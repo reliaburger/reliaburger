@@ -129,21 +129,142 @@ pub struct CutReport {
     pub cut: StandbyCut,
 }
 
+/// When this node asked for a cut, on its monotonic clock and its wall
+/// clock.
+#[derive(Debug, Clone, Copy)]
+struct Asked {
+    at: Instant,
+    unix_ms: u64,
+}
+
+impl Asked {
+    fn now() -> Self {
+        Asked {
+            at: Instant::now(),
+            unix_ms: crate::mustard::stats::now_unix_ms(),
+        }
+    }
+}
+
+/// One app's asks, for one generation of its standby.
+#[derive(Debug)]
+struct AppAsks {
+    generation: u64,
+    /// The first ask no answer has come to since the last answer: the home
+    /// may have taken a cut for it all the same.
+    unanswered: Option<Asked>,
+    /// The cut the home last answered with, and the first ask it can have
+    /// taken it for.
+    answered: Option<(String, Asked)>,
+    /// When the last cut received whole had been first asked for.
+    last_received: Option<Instant>,
+}
+
+/// When this node asked for each app's copies.
+///
+/// The next copy counts from when the last whole one was *asked for*, not
+/// from when it arrived (#3385): the home takes the cut as it's asked, so
+/// counting from the arrival would add every copy's sending time to the age
+/// of the cut the next one replaces. A copy that failed counts from its
+/// first try, because the home hands a retry the cut it already took.
+#[derive(Debug, Default)]
+struct CopySchedule {
+    apps: HashMap<AppId, AppAsks>,
+}
+
+impl CopySchedule {
+    /// A cut of `app` is asked for, for the first time or again.
+    fn ask(&mut self, app: &AppId, generation: u64, asked: Asked) {
+        self.apps
+            .entry(app.clone())
+            .or_insert_with(|| AppAsks {
+                generation,
+                unanswered: None,
+                answered: None,
+                last_received: None,
+            })
+            .unanswered
+            .get_or_insert(asked);
+    }
+
+    /// The home answered with `cut`: the one it answered with before, or a
+    /// newer one, which it took after that answer.
+    fn answered(&mut self, app: &AppId, cut: &str) {
+        let Some(asks) = self.apps.get_mut(app) else {
+            return;
+        };
+        let asked = asks.unanswered.take();
+        if asks.answered.as_ref().is_none_or(|(name, _)| name != cut) {
+            asks.answered = asked.map(|asked| (cut.to_string(), asked));
+        }
+    }
+
+    /// `cut` of `app` arrived whole. Returns when it was first asked for, on
+    /// this node's wall clock, if this Bun knows.
+    fn received(&mut self, app: &AppId, cut: &str) -> Option<u64> {
+        let asks = self.apps.get_mut(app)?;
+        let (_, asked) = asks.answered.take().filter(|(name, _)| name == cut)?;
+        asks.last_received = Some(asked.at);
+        Some(asked.unix_ms)
+    }
+
+    /// Forget every app that `node` is no longer the standby of, or is at
+    /// another generation: its old asks say nothing of the next copy. An app
+    /// whose copy is still arriving (`copying`) keeps them until it has, so
+    /// an order missing from one poll can't lose that copy's first ask.
+    fn keep(&mut self, node: &str, orders: &[StandbyOrder], copying: &dyn Fn(&AppId) -> bool) {
+        self.apps.retain(|app, asks| {
+            copying(app)
+                || orders.iter().any(|order| {
+                    &order.app == app && order.node.0 == node && order.generation == asks.generation
+                })
+        });
+    }
+
+    /// How long before `now` the last whole copy of `app` was asked for, or
+    /// `None` when none arrived since this Bun started.
+    fn since_asked(&self, app: &AppId, now: Instant) -> Option<Duration> {
+        self.apps
+            .get(app)?
+            .last_received
+            .map(|at| now.saturating_duration_since(at))
+    }
+}
+
+/// When the standby says a cut was taken: the earlier of the home's stamp
+/// and the standby's own clock when it first asked for that cut. The ask
+/// comes before the cut, so this never makes a copy look fresher than it
+/// is, however far ahead the home's clock runs (review of #3385). When the
+/// home also leads, the leader's clock can't catch that: it's the same one.
+/// `first_asked_unix_ms` is `None` when a restart of this Bun lost it.
+pub fn reported_taken_ms(home_unix_ms: u64, first_asked_unix_ms: Option<u64>) -> u64 {
+    first_asked_unix_ms.map_or(home_unix_ms, |asked| asked.min(home_unix_ms))
+}
+
+/// A copy that failed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CopyFailed {
+    /// The cut the home had answered with, if it had.
+    cut: Option<String>,
+    reason: String,
+}
+
 /// A node's standby work across passes.
 #[derive(Debug, Default)]
 pub struct StandbyWorker {
-    copies: HashMap<AppId, JoinHandle<Result<HeldReceipt, String>>>,
+    copies: HashMap<AppId, JoinHandle<Result<HeldReceipt, CopyFailed>>>,
     /// Whole cuts this node holds that the leader hasn't recorded yet.
     unreported: HashMap<AppId, (u64, StandbyCut)>,
     retry_at: HashMap<AppId, Instant>,
     pruned_at: Option<Instant>,
     volumes_dir: Option<PathBuf>,
-    /// When this node last received each app's cut whole, on its own
-    /// monotonic clock: what schedules the next copy.
-    received_at: HashMap<AppId, Instant>,
-    /// Whether this node has taken part in a standby since it started, so
-    /// it may hold cuts to prune after its last order goes.
+    /// When each app's copies were asked for: what schedules the next one.
+    schedule: CopySchedule,
+    /// Whether this node may hold cuts to prune: it has taken part in a
+    /// standby since it started, or held cuts when it started.
     had_orders: bool,
+    /// Whether this node has looked for cuts it held when it started.
+    looked_on_disk: bool,
     /// When each app's cuts on each side were first found unneeded.
     orphaned_since: HashMap<SideApp, Instant>,
 }
@@ -173,13 +294,13 @@ pub fn due_copies<'a>(
     orders: &'a [StandbyOrder],
     running: &dyn Fn(&AppId) -> bool,
     waiting: &dyn Fn(&AppId) -> bool,
-    since_last_received: &dyn Fn(&AppId) -> Option<Duration>,
+    since_last_asked: &dyn Fn(&AppId) -> Option<Duration>,
 ) -> Vec<&'a StandbyOrder> {
     orders
         .iter()
         .filter(|order| order.node.0 == node && !order.held_back)
         .filter(|order| !running(&order.app) && !waiting(&order.app))
-        .filter(|order| order.due(since_last_received(&order.app)))
+        .filter(|order| order.due(since_last_asked(&order.app)))
         .collect()
 }
 
@@ -214,8 +335,14 @@ impl StandbyWorker {
         super::node::record(links.node_name, orders);
         super::gauge::record(links.node_name, &standing.homes);
         self.had_orders |= !orders.is_empty();
-        // A node that has taken part in no standby since it started has
-        // nothing to do, and nothing to ask its agent.
+        // A node that restarted after its last order went still holds what
+        // it received or took before, and must sweep it (#3368).
+        if !self.had_orders && !self.looked_on_disk {
+            let volumes_dir = self.volumes_dir(links).await;
+            self.look_on_disk(volumes_dir).await;
+        }
+        // A node that has taken part in no standby since it started, and
+        // started with no cuts, has nothing to do.
         if !self.had_orders {
             return;
         }
@@ -223,6 +350,9 @@ impl StandbyWorker {
             return;
         };
         self.reap().await;
+        self.schedule.keep(links.node_name, orders, &|app| {
+            self.copies.contains_key(app)
+        });
         self.report(links, orders, leader_url, io_timeout).await;
         self.start_due(links, orders, &volumes_dir);
         if self.pruned_at.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
@@ -238,6 +368,29 @@ impl StandbyWorker {
             )
             .await;
         }
+    }
+
+    /// Look once in `volumes_dir` for cuts this node held when it started:
+    /// a former standby or home that restarted after its last order went
+    /// (a power cut, say) gets no order to wake it, yet its cuts still need
+    /// the sweep (#3368). With no directory yet (the agent didn't answer),
+    /// the next pass looks again.
+    async fn look_on_disk(&mut self, volumes_dir: Option<PathBuf>) {
+        let Some(dir) = volumes_dir else {
+            return;
+        };
+        self.looked_on_disk = true;
+        let found = tokio::task::spawn_blocking(move || {
+            let home = HomeCuts::new(&dir).apps();
+            let held = HeldCuts::new(&dir).apps();
+            [home, held].into_iter().any(|apps| match apps {
+                Ok(apps) => !apps.is_empty(),
+                Err(error) => error.kind() != io::ErrorKind::NotFound,
+            })
+        })
+        .await
+        .unwrap_or(true);
+        self.had_orders |= found;
     }
 
     /// Delete the cuts this node no longer needs: a home's of an app it
@@ -333,11 +486,18 @@ impl StandbyWorker {
                         receipt.name,
                         receipt.bytes()
                     );
-                    self.received_at.insert(app.clone(), Instant::now());
-                    self.unreported
-                        .insert(app, (receipt.generation, cut_of(&receipt)));
+                    self.schedule.answered(&app, &receipt.name);
+                    let asked = self.schedule.received(&app, &receipt.name);
+                    // Only in the report: the receipt keeps the home's own
+                    // stamp, as the home recorded it.
+                    let mut cut = cut_of(&receipt);
+                    cut.taken_at_unix_ms = reported_taken_ms(cut.taken_at_unix_ms, asked);
+                    self.unreported.insert(app, (receipt.generation, cut));
                 }
-                Ok(Err(reason)) => {
+                Ok(Err(CopyFailed { cut, reason })) => {
+                    if let Some(cut) = cut {
+                        self.schedule.answered(&app, &cut);
+                    }
                     crate::diag!("standby: copying {app}'s cut failed: {reason}; trying again");
                     self.retry_at.insert(app, Instant::now() + RETRY_AFTER);
                 }
@@ -413,11 +573,7 @@ impl StandbyWorker {
             orders,
             &|app| self.copies.contains_key(app),
             &|app| self.retry_at.contains_key(app) || self.unreported.contains_key(app),
-            &|app| {
-                self.received_at
-                    .get(app)
-                    .map(|at| now.saturating_duration_since(*at))
-            },
+            &|app| self.schedule.since_asked(app, now),
         )
         .into_iter()
         .cloned()
@@ -454,7 +610,8 @@ impl StandbyWorker {
             };
             let token = links.service_token.clone();
             let volumes_dir = volumes_dir.to_path_buf();
-            let app = order.app.clone();
+            let (app, generation) = (order.app.clone(), order.generation);
+            self.schedule.ask(&app, generation, Asked::now());
             let task =
                 tokio::spawn(
                     async move { copy_cut(client, token, base, volumes_dir, order).await },
@@ -617,15 +774,35 @@ pub(crate) async fn copy_cut(
     base: String,
     volumes_dir: PathBuf,
     order: StandbyOrder,
-) -> Result<HeldReceipt, String> {
-    let (namespace, app) = (order.app.namespace.clone(), order.app.name.clone());
+) -> Result<HeldReceipt, CopyFailed> {
     let authed = |request: reqwest::RequestBuilder| match &token {
         Some(token) => request.bearer_auth(token),
         None => request,
     };
+    let taken = ask_for_cut(&client, &authed, &base, &volumes_dir, &order)
+        .await
+        .map_err(|reason| CopyFailed { cut: None, reason })?;
+    let cut = taken.name.clone();
+    receive_cut(&client, &authed, &base, &volumes_dir, &order, taken)
+        .await
+        .map_err(|reason| CopyFailed {
+            cut: Some(cut),
+            reason,
+        })
+}
+
+/// Ask the home for a cut: a new one, or the one this node failed to
+/// receive.
+async fn ask_for_cut(
+    client: &reqwest::Client,
+    authed: &impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    base: &str,
+    volumes_dir: &std::path::Path,
+    order: &StandbyOrder,
+) -> Result<CutTaken, String> {
     // A standby that would fill its disk receives nothing; it tries again
     // after the usual wait.
-    let floor_dir = volumes_dir.clone();
+    let floor_dir = volumes_dir.to_path_buf();
     if let Some(full) =
         tokio::task::spawn_blocking(move || super::copy::floor_refusal_at(&floor_dir))
             .await
@@ -660,13 +837,26 @@ pub(crate) async fn copy_cut(
     if super::copy::parse_cut_name(&taken.name) != Some((order.generation, taken.sequence)) {
         return Err(format!("{} answered with cut {:?}", order.home, taken.name));
     }
+    Ok(taken)
+}
+
+/// Receive every volume of `taken` and write its receipt.
+async fn receive_cut(
+    client: &reqwest::Client,
+    authed: &impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    base: &str,
+    volumes_dir: &std::path::Path,
+    order: &StandbyOrder,
+    taken: CutTaken,
+) -> Result<HeldReceipt, String> {
+    let (namespace, app) = (order.app.namespace.clone(), order.app.name.clone());
     // The parent both sides hold: the cut the leader recorded, if this node
     // still holds it whole; or, before the first of this generation, the
     // base a failover left, if this node (the old home) still holds the cut
     // it took itself.
     let parent = {
         let (namespace, app, order) = (namespace.clone(), app.clone(), order.clone());
-        let volumes_dir = volumes_dir.clone();
+        let volumes_dir = volumes_dir.to_path_buf();
         tokio::task::spawn_blocking(move || parent_held(&volumes_dir, &namespace, &app, &order))
             .await
             .map_err(|error| error.to_string())?
@@ -683,11 +873,11 @@ pub(crate) async fn copy_cut(
             ));
         };
         let received = receive_volume(
-            &client,
-            &authed,
-            &base,
-            &volumes_dir,
-            &order,
+            client,
+            authed,
+            base,
+            volumes_dir,
+            order,
             volume,
             &taken.name,
             parent.as_deref(),
@@ -703,11 +893,11 @@ pub(crate) async fn copy_cut(
                     order.app
                 );
                 let checked = receive_volume(
-                    &client,
-                    &authed,
-                    &base,
-                    &volumes_dir,
-                    &order,
+                    client,
+                    authed,
+                    base,
+                    volumes_dir,
+                    order,
                     volume,
                     &taken.name,
                     None,
@@ -737,7 +927,7 @@ pub(crate) async fn copy_cut(
         home: order.home.0.clone(),
         volumes,
     };
-    let held = HeldCuts::new(&volumes_dir);
+    let held = HeldCuts::new(volumes_dir);
     let written = receipt.clone();
     tokio::task::spawn_blocking(move || held.write_receipt(&namespace, &app, &written))
         .await
@@ -929,6 +1119,122 @@ mod tests {
         }
     }
 
+    fn asked(start: Instant, secs: u64) -> Asked {
+        Asked {
+            at: start + Duration::from_secs(secs),
+            unix_ms: 1_000_000 + secs * 1000,
+        }
+    }
+
+    /// #3385: the copies start an interval apart, however long each takes to
+    /// send, so a copy's age never counts a sending time twice. A failed
+    /// try counts from the first, since the home hands the retry the same
+    /// cut.
+    #[test]
+    fn the_next_copy_counts_from_when_the_last_was_asked_for() {
+        let app = AppId::new("db", "default");
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut schedule = CopySchedule::default();
+        assert_eq!(schedule.since_asked(&app, at(0)), None);
+        schedule.ask(&app, 1, asked(start, 0));
+        assert_eq!(schedule.since_asked(&app, at(5)), None);
+        schedule.answered(&app, "g1-1");
+        assert_eq!(schedule.received(&app, "g1-1"), Some(1_000_000));
+        assert_eq!(
+            schedule.since_asked(&app, at(90)),
+            Some(Duration::from_secs(90))
+        );
+        schedule.ask(&app, 1, asked(start, 90));
+        // The first try's send failed; the second arrives.
+        schedule.answered(&app, "g1-2");
+        schedule.ask(&app, 1, asked(start, 120));
+        schedule.answered(&app, "g1-2");
+        assert_eq!(schedule.received(&app, "g1-2"), Some(1_090_000));
+        assert_eq!(
+            schedule.since_asked(&app, at(180)),
+            Some(Duration::from_secs(90))
+        );
+    }
+
+    /// Review of #3385: a home that took a newer cut, because the one it
+    /// answered with grew too old to hand out again, took it after that
+    /// answer. So the newer cut counts from the first ask since, not from
+    /// the old cut's. An ask nobody answered may still have been the one it
+    /// was taken for.
+    #[test]
+    fn a_newer_cut_counts_from_the_first_ask_since_the_older_ones_answer() {
+        let app = AppId::new("db", "default");
+        let start = Instant::now();
+        let mut schedule = CopySchedule::default();
+        schedule.ask(&app, 1, asked(start, 0));
+        schedule.answered(&app, "g1-1");
+        schedule.ask(&app, 1, asked(start, 200));
+        schedule.ask(&app, 1, asked(start, 230));
+        schedule.answered(&app, "g1-2");
+        assert_eq!(schedule.received(&app, "g1-2"), Some(1_200_000));
+    }
+
+    /// Review of #3385: once the order goes, or its generation changes, the
+    /// old asks say nothing of the next copy.
+    #[test]
+    fn the_asks_go_with_the_order() {
+        let app = AppId::new("db", "default");
+        let start = Instant::now();
+        let current = order("b", "a", None);
+        let mut next = current.clone();
+        next.generation = 2;
+        for orders in [vec![], vec![next], vec![order("a", "b", None)]] {
+            let mut schedule = CopySchedule::default();
+            schedule.ask(&app, 1, asked(start, 0));
+            schedule.keep("b", std::slice::from_ref(&current), &|_| false);
+            assert!(schedule.apps.contains_key(&app));
+            schedule.keep("b", &orders, &|_| false);
+            schedule.ask(&app, 2, asked(start, 500));
+            schedule.answered(&app, "g2-1");
+            assert_eq!(schedule.received(&app, "g2-1"), Some(1_500_000));
+        }
+    }
+
+    /// Review of #3385: a home whose clock is ten minutes ahead stamps its
+    /// cut ten minutes late. The standby reports the time it first asked
+    /// instead, and keeps the home's stamp in its own receipt. A home whose
+    /// clock is behind, or a Bun that lost its first ask, leaves the stamp.
+    #[tokio::test]
+    async fn a_cut_is_reported_no_later_than_it_was_first_asked_for() {
+        let app = AppId::new("db", "default");
+        let now = Asked::now();
+        let ahead = now.unix_ms + 600_000;
+        let behind = now.unix_ms - 600_000;
+        for (stamp, first_ask, reported) in [
+            (ahead, Some(now), now.unix_ms),
+            (behind, Some(now), behind),
+            (ahead, None, ahead),
+        ] {
+            let mut worker = StandbyWorker::default();
+            if let Some(first_ask) = first_ask {
+                worker.schedule.ask(&app, 1, first_ask);
+            }
+            let receipt = HeldReceipt {
+                schema: RECEIPT_SCHEMA,
+                name: "g1-1".into(),
+                generation: 1,
+                sequence: 1,
+                taken_at_unix_ms: stamp,
+                epoch: 0,
+                home: "a".into(),
+                volumes: Vec::new(),
+            };
+            let copy = tokio::spawn(async move { Ok(receipt) });
+            while !copy.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            worker.copies.insert(app.clone(), copy);
+            worker.reap().await;
+            assert_eq!(worker.unreported[&app].1.taken_at_unix_ms, reported);
+        }
+    }
+
     /// Follow-up to #3288: a held-back order copies nothing, however due.
     #[test]
     fn a_held_back_order_copies_nothing() {
@@ -1015,6 +1321,197 @@ mod tests {
             since,
             at,
         )
+    }
+
+    /// A plain directory standing in for a cut of db received on this
+    /// node, under `volumes`.
+    fn held_cut_of_db(volumes: &std::path::Path) -> PathBuf {
+        let cut = volumes
+            .join(super::super::copy::HELD_DIR)
+            .join("default/db/data/g1-4/g1-4");
+        std::fs::create_dir_all(&cut).unwrap();
+        cut
+    }
+
+    /// #3368: b held db's standby, the standby moved to c, and b restarted
+    /// (a power cut) after its last order went. No order names b now, yet
+    /// it still finds the copy it received, and the sweep deletes it once
+    /// the leader has released it and the grace has passed.
+    #[tokio::test]
+    async fn a_former_standby_that_restarted_with_no_orders_still_sweeps_its_copy() {
+        let volumes = tempfile::tempdir().unwrap();
+        let cut = held_cut_of_db(volumes.path());
+        let mut worker = StandbyWorker::default();
+        worker
+            .look_on_disk(Some(volumes.path().to_path_buf()))
+            .await;
+        assert!(worker.had_orders, "a node holding cuts has work to do");
+        let replaced = vec![order("c", "a", Some(4))];
+        let released = StandbyStanding::default();
+        let start = Instant::now();
+        worker
+            .prune_orphans("b", &replaced, &released, volumes.path(), start)
+            .await;
+        assert!(cut.exists(), "kept for the grace");
+        worker
+            .prune_orphans(
+                "b",
+                &replaced,
+                &released,
+                volumes.path(),
+                start + ORPHAN_AFTER,
+            )
+            .await;
+        assert!(!cut.exists(), "the moved standby's old copy is gone");
+        assert!(
+            !volumes
+                .path()
+                .join(super::super::copy::HELD_DIR)
+                .join("default/db")
+                .exists()
+        );
+    }
+
+    /// #3368 through `pass` itself: a node with no orders since it started
+    /// (a restarted former standby) still asks its agent where its volumes
+    /// are, finds the copy it received, and starts the copy's grace.
+    #[tokio::test]
+    async fn a_pass_with_no_orders_finds_a_restarted_standby_s_copy() {
+        let volumes = tempfile::tempdir().unwrap();
+        held_cut_of_db(volumes.path());
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(4);
+        let answer = volumes.path().to_path_buf();
+        let agent = tokio::spawn(async move {
+            while let Some(command) = cmd_rx.recv().await {
+                if let crate::bun::agent::AgentCommand::VolumesDir { response } = command {
+                    let _ = response.send(answer.clone());
+                }
+            }
+        });
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let (_directory_tx, directory) =
+            tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
+        let links = VolumeLinks {
+            cmd_tx: &cmd_tx,
+            cluster_http: &http,
+            service_token: &None,
+            directory: &directory,
+            node_name: "b",
+            policy: Default::default(),
+        };
+        let mut worker = StandbyWorker::default();
+        worker
+            .pass(
+                &links,
+                &[],
+                &StandbyStanding::default(),
+                "http://127.0.0.1:9",
+                Duration::from_secs(1),
+            )
+            .await;
+        assert!(
+            worker.orphaned_since.contains_key(&db_on(Side::Held)),
+            "the sweep ran and started the copy's grace: {:?}",
+            worker.orphaned_since
+        );
+        agent.abort();
+    }
+
+    /// Review of #3385: an order missing from one poll doesn't make the node
+    /// forget when it asked for the copy it's still receiving, so a home with
+    /// a fast clock can't get its own stamp reported that way.
+    #[tokio::test]
+    async fn a_copy_in_flight_keeps_its_ask_while_its_order_is_away() {
+        let volumes = tempfile::tempdir().unwrap();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(4);
+        let answer = volumes.path().to_path_buf();
+        let agent = tokio::spawn(async move {
+            while let Some(command) = cmd_rx.recv().await {
+                if let crate::bun::agent::AgentCommand::VolumesDir { response } = command {
+                    let _ = response.send(answer.clone());
+                }
+            }
+        });
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let (_directory_tx, directory) =
+            tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
+        let links = VolumeLinks {
+            cmd_tx: &cmd_tx,
+            cluster_http: &http,
+            service_token: &None,
+            directory: &directory,
+            node_name: "b",
+            policy: Default::default(),
+        };
+        let app = AppId::new("db", "default");
+        let asked = Asked::now();
+        let mut worker = StandbyWorker {
+            had_orders: true,
+            ..Default::default()
+        };
+        worker.schedule.ask(&app, 1, asked);
+        let (finish, finished) = tokio::sync::oneshot::channel::<HeldReceipt>();
+        worker.copies.insert(
+            app.clone(),
+            tokio::spawn(async move { Ok(finished.await.unwrap()) }),
+        );
+        for orders in [vec![], vec![order("b", "a", None)]] {
+            worker
+                .pass(
+                    &links,
+                    &orders,
+                    &StandbyStanding::default(),
+                    "http://127.0.0.1:9",
+                    Duration::from_secs(1),
+                )
+                .await;
+        }
+        finish
+            .send(HeldReceipt {
+                schema: RECEIPT_SCHEMA,
+                name: "g1-1".into(),
+                generation: 1,
+                sequence: 1,
+                taken_at_unix_ms: asked.unix_ms + 600_000,
+                epoch: 0,
+                home: "a".into(),
+                volumes: Vec::new(),
+            })
+            .unwrap();
+        while !worker.copies[&app].is_finished() {
+            tokio::task::yield_now().await;
+        }
+        worker.reap().await;
+        assert_eq!(worker.unreported[&app].1.taken_at_unix_ms, asked.unix_ms);
+        agent.abort();
+    }
+
+    /// A node that never held a cut doesn't wake for the standby, and a
+    /// node whose agent hasn't named its volumes yet looks again.
+    #[tokio::test]
+    async fn a_node_with_no_cuts_stays_idle_and_looks_once() {
+        let mut worker = StandbyWorker::default();
+        worker.look_on_disk(None).await;
+        assert!(!worker.looked_on_disk, "no directory yet: look again");
+        let volumes = tempfile::tempdir().unwrap();
+        worker
+            .look_on_disk(Some(volumes.path().to_path_buf()))
+            .await;
+        assert!(worker.looked_on_disk);
+        assert!(!worker.had_orders, "nothing here, nothing to do");
+        // An empty side (a namespace with no apps) is no cut either.
+        std::fs::create_dir_all(
+            volumes
+                .path()
+                .join(super::super::copy::HELD_DIR)
+                .join("default"),
+        )
+        .unwrap();
+        let mut worker = StandbyWorker::default();
+        worker
+            .look_on_disk(Some(volumes.path().to_path_buf()))
+            .await;
+        assert!(!worker.had_orders);
     }
 
     /// Review of #3288: b held db's standby and was replaced (c seeds a

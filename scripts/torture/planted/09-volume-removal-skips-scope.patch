@@ -1,0 +1,24 @@
+Planted bug: anyone who may deploy can delete another team's volume.
+
+Promise: 9
+Bug: The volume removal route checks the token's role, but not which namespace the token is for.
+Expect: a deployer token for one namespace removes a volume in another, instead of getting a 403.
+Test: lib bun::api::tests::a_volume_removal_needs_a_deployer_in_the_volumes_namespace
+Reason: a deployer for team-b
+Soak: none yet: #3420 calls every route
+
+diff --git a/src/bun/api/volumes.rs b/src/bun/api/volumes.rs
+index 87a25b3d2..480059e0f 100644
+--- a/src/bun/api/volumes.rs
++++ b/src/bun/api/volumes.rs
+@@ -101,10 +101,6 @@ pub(super) async fn volume_delete_handler(
+     {
+         return response;
+     }
+-    if let Err(response) = crate::sesame::auth::authorize_scoped(auth.as_deref(), &app, &namespace)
+-    {
+-        return response;
+-    }
+     if let Err(response) = enforce_permission(
+         &state,
+         auth.as_deref(),

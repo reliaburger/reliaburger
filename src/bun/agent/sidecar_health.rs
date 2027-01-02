@@ -115,7 +115,7 @@ impl SidecarHealth {
                 if status.is_healthy() {
                     self.counters.record_healthy();
                 } else {
-                    self.counters.record_unhealthy();
+                    self.counters.record_unhealthy(now);
                 }
                 if let Some(next @ (ContainerState::Unhealthy | ContainerState::Running)) =
                     crate::bun::health::evaluate_result(
